@@ -5,6 +5,7 @@ import '../../core/theme/fame_theme.dart';
 import '../../domain/engine/character_roster.dart';
 import '../../domain/models/character_profile.dart';
 import '../call/live_voice_call_screen.dart';
+import '../history/call_history_screen.dart';
 import '../settings/settings_screen.dart';
 
 enum _GenderFilter { all, female, male }
@@ -19,24 +20,184 @@ class CharacterGalleryScreen extends StatefulWidget {
 class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
   _GenderFilter _filter = _GenderFilter.all;
   Map<String, int> _bondOverrides = const <String, int>{};
+  bool _appliedInitialVoicePref = false;
 
   @override
   void initState() {
     super.initState();
-    _loadBonds();
+    _loadState();
   }
 
-  Future<void> _loadBonds() async {
+  Future<void> _loadState() async {
     try {
       final stored = await FameDatabase.instance.allBonds();
+      final prefs = await FameDatabase.instance.getUserProfile();
       if (!mounted) return;
-      setState(() => _bondOverrides = stored);
+      setState(() {
+        _bondOverrides = stored;
+        if (!_appliedInitialVoicePref) {
+          _appliedInitialVoicePref = true;
+          _filter = switch (prefs.voicePreference) {
+            'Female' => _GenderFilter.female,
+            'Male' => _GenderFilter.male,
+            _ => _GenderFilter.all,
+          };
+        }
+      });
     } on Object catch (_) {}
   }
 
-  Future<void> _openCall(CharacterProfile character) async {
-    await LiveVoiceCallScreen.open(context, character);
-    await _loadBonds();
+  Future<void> _showCharacterSheet(CharacterProfile character) async {
+    List<String> memories = const <String>[];
+    try {
+      memories = await FameDatabase.instance.recentMemoriesFor(character.id, limit: 3);
+    } on Object catch (_) {}
+    if (!mounted) return;
+
+    final accent = Color(character.accentColorValue);
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: FameTheme.surface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.white24,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(18),
+                      child: Image.asset(
+                        character.portraitAsset,
+                        width: 76,
+                        height: 92,
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${character.name}, ${character.age}',
+                            style: const TextStyle(
+                              color: FameTheme.ink,
+                              fontSize: 21,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          Text(
+                            '${character.city} · ${character.voiceName} (${character.voiceStyle})',
+                            style: TextStyle(color: accent, fontSize: 12),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            character.tagline,
+                            style: const TextStyle(color: FameTheme.muted, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Bond ${character.relationshipBond}/100',
+                  style: TextStyle(color: accent, fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: LinearProgressIndicator(
+                    value: character.relationshipBond / 100.0,
+                    minHeight: 7,
+                    backgroundColor: FameTheme.surfaceAlt,
+                    color: accent,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: character.languages
+                      .map((lang) => Chip(
+                            label: Text(lang, style: const TextStyle(fontSize: 11)),
+                            visualDensity: VisualDensity.compact,
+                            backgroundColor: FameTheme.surfaceAlt,
+                          ))
+                      .toList(),
+                ),
+                if (memories.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Recent memories',
+                    style: TextStyle(
+                      color: FameTheme.ink,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  ...memories.map(
+                    (m) => Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text(
+                        '• $m',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: FameTheme.muted, fontSize: 12),
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                SizedBox(
+                  height: 48,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: FameTheme.success,
+                      foregroundColor: FameTheme.bg,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    onPressed: () async {
+                      Navigator.of(ctx).pop();
+                      await LiveVoiceCallScreen.open(context, character);
+                      await _loadState();
+                    },
+                    icon: const Icon(Icons.call_rounded),
+                    label: Text(
+                      'Start Voice Call with ${character.name}',
+                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -67,12 +228,22 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
         ),
         actions: [
           IconButton(
+            tooltip: 'Call History & Memories',
+            onPressed: () async {
+              await Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const CallHistoryScreen()),
+              );
+              await _loadState();
+            },
+            icon: const Icon(Icons.history_rounded, color: FameTheme.accentCyan),
+          ),
+          IconButton(
             tooltip: 'Settings & Proxy Health',
             onPressed: () async {
               await Navigator.of(context).push(
                 MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
               );
-              await _loadBonds();
+              await _loadState();
             },
             icon: const Icon(Icons.tune_rounded, color: FameTheme.accentGold),
           ),
@@ -104,7 +275,7 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
               itemCount: chars.length,
               itemBuilder: (_, index) => _CharacterCard(
                 character: chars[index],
-                onTap: () => _openCall(chars[index]),
+                onTap: () => _showCharacterSheet(chars[index]),
               ),
             ),
           ),
