@@ -4,8 +4,8 @@ import 'package:flutter/material.dart';
 import '../../core/auth/auth_service.dart';
 import '../../core/theme/fame_theme.dart';
 
-/// Auth guard shown after the intro when Firebase is configured.
-/// Supports Google Sign-In, Email/Password (with strength & reset), and Guest mode.
+/// Cinematic dark auth guard shown after the intro when Firebase is configured.
+/// Supports Google Sign-In, Email/Password (strength + reset), and Guest mode.
 class AuthGateScreen extends StatelessWidget {
   const AuthGateScreen({
     super.key,
@@ -148,131 +148,297 @@ class _FameSignInViewState extends State<_FameSignInView> {
     }
   }
 
+  InputDecoration _inputDecoration(String label, {String? helper, Widget? suffix}) {
+    return InputDecoration(
+      labelText: label,
+      helperText: helper,
+      filled: true,
+      fillColor: FameTheme.surfaceAlt.withValues(alpha: 0.72),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide.none,
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: const BorderSide(color: FameTheme.accentCyan, width: 1.4),
+      ),
+      suffixIcon: suffix,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: FameTheme.bg,
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 380),
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(20),
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: RadialGradient(
+                center: Alignment(0, -0.7),
+                radius: 1.25,
+                colors: [
+                  Color(0x558B6CFF),
+                  Color(0x224CD4E8),
+                  FameTheme.bg,
+                ],
+              ),
+            ),
+          ),
+          SafeArea(
+            child: Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 20),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 400),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const Icon(
-                        Icons.graphic_eq_rounded,
-                        color: FameTheme.accentCyan,
-                        size: 38,
+                      Container(
+                        width: 78,
+                        height: 78,
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: FameTheme.accentCyan.withValues(alpha: 0.7),
+                            width: 2,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: FameTheme.accentViolet.withValues(alpha: 0.45),
+                              blurRadius: 24,
+                              spreadRadius: 2,
+                            ),
+                          ],
+                        ),
+                        child: ClipOval(
+                          child: Image.asset(
+                            'assets/icon/app_icon.jpg',
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, __, ___) => const Icon(
+                              Icons.graphic_eq_rounded,
+                              color: FameTheme.accentCyan,
+                              size: 36,
+                            ),
+                          ),
+                        ),
                       ),
-                      const SizedBox(height: 10),
+                      const SizedBox(height: 14),
                       const Text(
-                        'Welcome to Fame',
-                        textAlign: TextAlign.center,
+                        'FAME',
                         style: TextStyle(
                           color: FameTheme.ink,
-                          fontSize: 22,
-                          fontWeight: FontWeight.w800,
+                          fontSize: 28,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 5,
                         ),
                       ),
                       const SizedBox(height: 4),
                       const Text(
-                        'Sign in securely to start real-time AI voice calls.',
+                        'Real-time multilingual AI voice companions',
                         textAlign: TextAlign.center,
-                        style: TextStyle(color: FameTheme.muted, fontSize: 12),
+                        style: TextStyle(color: FameTheme.muted, fontSize: 13),
                       ),
-                      const SizedBox(height: 16),
-                      FilledButton.icon(
-                        onPressed: _busy ? null : _submitGoogle,
-                        icon: const Icon(Icons.account_circle_outlined),
-                        label: const Text('Continue with Google'),
-                      ),
-                      const SizedBox(height: 12),
-                      TextField(
-                        controller: _emailCtrl,
-                        keyboardType: TextInputType.emailAddress,
-                        autocorrect: false,
-                        autofillHints: const <String>[AutofillHints.email],
-                        decoration: const InputDecoration(
-                          labelText: 'Email',
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      TextField(
-                        controller: _passCtrl,
-                        obscureText: _obscurePassword,
-                        enableSuggestions: false,
-                        autocorrect: false,
-                        decoration: InputDecoration(
-                          labelText: 'Password',
-                          helperText: _isRegister
-                              ? '8+ chars, uppercase, lowercase & number'
-                              : null,
-                          border: const OutlineInputBorder(),
-                          suffixIcon: IconButton(
-                            onPressed: () => setState(
-                              () => _obscurePassword = !_obscurePassword,
-                            ),
-                            icon: Icon(
-                              _obscurePassword
-                                  ? Icons.visibility_outlined
-                                  : Icons.visibility_off_outlined,
-                            ),
+                      const SizedBox(height: 22),
+                      Container(
+                        padding: const EdgeInsets.all(20),
+                        decoration: BoxDecoration(
+                          color: FameTheme.surface.withValues(alpha: 0.88),
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.08),
                           ),
                         ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            SizedBox(
+                              height: 48,
+                              child: FilledButton.icon(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: Colors.white,
+                                  foregroundColor: const Color(0xFF14161F),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                ),
+                                onPressed: _busy ? null : _submitGoogle,
+                                icon: _busy
+                                    ? const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(Icons.g_mobiledata_rounded, size: 26),
+                                label: const Text(
+                                  'Continue with Google',
+                                  style: TextStyle(fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Divider(
+                                    color: Colors.white.withValues(alpha: 0.12),
+                                  ),
+                                ),
+                                const Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 10),
+                                  child: Text(
+                                    'OR EMAIL',
+                                    style: TextStyle(
+                                      color: FameTheme.muted,
+                                      fontSize: 10,
+                                      letterSpacing: 1.2,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Divider(
+                                    color: Colors.white.withValues(alpha: 0.12),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 16),
+                            TextField(
+                              controller: _emailCtrl,
+                              keyboardType: TextInputType.emailAddress,
+                              autocorrect: false,
+                              autofillHints: const <String>[AutofillHints.email],
+                              decoration: _inputDecoration('Email'),
+                            ),
+                            const SizedBox(height: 12),
+                            TextField(
+                              controller: _passCtrl,
+                              obscureText: _obscurePassword,
+                              enableSuggestions: false,
+                              autocorrect: false,
+                              decoration: _inputDecoration(
+                                'Password',
+                                helper: _isRegister
+                                    ? '8+ chars, uppercase, lowercase & number'
+                                    : null,
+                                suffix: IconButton(
+                                  onPressed: () => setState(
+                                    () => _obscurePassword = !_obscurePassword,
+                                  ),
+                                  icon: Icon(
+                                    _obscurePassword
+                                        ? Icons.visibility_outlined
+                                        : Icons.visibility_off_outlined,
+                                    color: FameTheme.muted,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            if (_error != null) ...[
+                              const SizedBox(height: 10),
+                              Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: FameTheme.danger.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  _error!,
+                                  style: const TextStyle(
+                                    color: FameTheme.danger,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                            ],
+                            if (_info != null) ...[
+                              const SizedBox(height: 10),
+                              Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: FameTheme.success.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  _info!,
+                                  style: const TextStyle(
+                                    color: FameTheme.success,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 14),
+                            SizedBox(
+                              height: 46,
+                              child: FilledButton(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: FameTheme.accentViolet,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
+                                ),
+                                onPressed: _busy ? null : _submitEmail,
+                                child: Text(
+                                  _isRegister ? 'Create Account' : 'Sign In',
+                                  style: const TextStyle(fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                TextButton(
+                                  onPressed: _busy
+                                      ? null
+                                      : () => setState(() {
+                                            _isRegister = !_isRegister;
+                                            _error = null;
+                                            _info = null;
+                                          }),
+                                  child: Text(
+                                    _isRegister ? 'Have account? Sign In' : 'Create account',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                                if (!_isRegister)
+                                  TextButton(
+                                    onPressed: _busy ? null : _sendReset,
+                                    child: const Text(
+                                      'Forgot password?',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: FameTheme.accentCyan,
+                                side: BorderSide(
+                                  color: FameTheme.accentCyan.withValues(alpha: 0.45),
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                              ),
+                              onPressed: _busy ? null : _continueAsGuest,
+                              icon: const Icon(Icons.person_outline_rounded, size: 18),
+                              label: const Text('Continue as Guest'),
+                            ),
+                          ],
+                        ),
                       ),
-                      if (_error != null) ...[
-                        const SizedBox(height: 10),
-                        Text(
-                          _error!,
-                          style: const TextStyle(color: FameTheme.danger, fontSize: 12),
-                        ),
-                      ],
-                      if (_info != null) ...[
-                        const SizedBox(height: 10),
-                        Text(
-                          _info!,
-                          style: const TextStyle(color: FameTheme.success, fontSize: 12),
-                        ),
-                      ],
                       const SizedBox(height: 14),
-                      OutlinedButton(
-                        onPressed: _busy ? null : _submitEmail,
-                        child: Text(_isRegister ? 'Create Account' : 'Sign In with Email'),
-                      ),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          TextButton(
-                            onPressed: _busy
-                                ? null
-                                : () => setState(() {
-                                      _isRegister = !_isRegister;
-                                      _error = null;
-                                      _info = null;
-                                    }),
-                            child: Text(
-                              _isRegister ? 'Have account? Sign In' : 'Register',
-                            ),
-                          ),
-                          if (!_isRegister)
-                            TextButton(
-                              onPressed: _busy ? null : _sendReset,
-                              child: const Text('Forgot password?'),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      TextButton.icon(
-                        onPressed: _busy ? null : _continueAsGuest,
-                        icon: const Icon(Icons.person_outline_rounded),
-                        label: const Text('Continue as Guest'),
+                      const Text(
+                        'Audio is processed only during active calls. Never share passwords, IDs, or bank details.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: FameTheme.muted, fontSize: 11),
                       ),
                     ],
                   ),
@@ -280,7 +446,7 @@ class _FameSignInViewState extends State<_FameSignInView> {
               ),
             ),
           ),
-        ),
+        ],
       ),
     );
   }
