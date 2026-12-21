@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:record/record.dart';
 
+import '../../core/auth/auth_service.dart';
 import '../../core/config/app_config.dart';
 import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
@@ -15,7 +16,8 @@ import '../../domain/engine/voice_state_machine.dart';
 import '../../domain/models/character_profile.dart';
 
 /// Real-time AI voice call UI wired to GeminiLiveProxyClient, AudioRecorder
-/// (16 kHz PCM capture), FameDatabase (memories + bonds), and secure BYOK key.
+/// (16 kHz PCM capture), FameDatabase (memories + bonds), AuthService JWT,
+/// and optional secure BYOK key.
 class LiveVoiceCallScreen extends StatefulWidget {
   const LiveVoiceCallScreen({
     super.key,
@@ -199,6 +201,8 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
         byokKey = await _storage.read(key: _byokStorageKey);
       } on Object catch (_) {}
 
+      final firebaseIdToken = await AuthService.instance.getIdToken();
+
       List<String> recentMemories = const <String>[];
       try {
         recentMemories =
@@ -211,6 +215,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
         thinkingLevel: _thinking,
         lockedLanguage: _lockedLanguage,
         recentMemories: recentMemories,
+        firebaseIdToken: firebaseIdToken,
         directByokApiKey: byokKey,
       );
       if (!mounted) return;
