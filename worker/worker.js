@@ -1,19 +1,26 @@
 /**
- * Fame Live Proxy — Cloudflare Worker v3.0.0 (Zero-APK-Update Backend + Security Hardened)
+ * Fame Live Proxy — Cloudflare Worker v3.1.0 (Zero-APK-Update Backend + Security Hardened)
  *
  * Edit REMOTE_CONFIG or MASTER_VOICE_REALISM_PROMPT below and redeploy to update
- * tones, anti-AI rules, VAD sensitivity, or active models for ALL installed apps
+ * tones, banners, feature flags, VAD sensitivity, or active models for ALL installed apps
  * instantly — ZERO APK rebuild required.
  */
 
 const REMOTE_CONFIG = {
-  configVersion: '3.0.0',
+  configVersion: '3.1.0',
   promptVersion: '2026-12-22-human-realism-v1',
   maintenanceMode: false,
   maintenanceMessage: '',
+  announcementBanner: '',
   minAppVersion: '1.0.0',
   defaultModel: 'gemini-4-live',
   defaultThinkingLevel: 'HIGH',
+  featureFlags: {
+    enableByok: true,
+    enableGuestLogin: true,
+    enableCallHistory: true,
+    autoFailover: true,
+  },
   activeModels: [
     'gemini-4-live',
     'gemini-3.8-live-extended-thinking',
@@ -131,12 +138,9 @@ function checkRateLimit(key, limit, windowMs = 60_000) {
 function hasForbiddenKeys(value, depth = 0) {
   if (depth > 16) return true;
   if (value === null || typeof value !== 'object') return false;
-  if (Array.isArray(value)) {
-    return value.some((item) => hasForbiddenKeys(item, depth + 1));
-  }
+  if (Array.isArray(value)) return value.some((item) => hasForbiddenKeys(item, depth + 1));
   for (const key of Object.keys(value)) {
-    if (FORBIDDEN_KEYS.has(key)) return true;
-    if (hasForbiddenKeys(value[key], depth + 1)) return true;
+    if (FORBIDDEN_KEYS.has(key) || hasForbiddenKeys(value[key], depth + 1)) return true;
   }
   return false;
 }
@@ -208,7 +212,6 @@ async function resolveCaller(request, url, env) {
   const authHeader = request.headers.get('Authorization') || '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   const token = bearer || url.searchParams.get('token') || '';
-
   if (env.FIREBASE_PROJECT_ID) {
     const uid = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID);
     return { uid, ip, authenticated: true };
@@ -235,10 +238,6 @@ function frameByteLength(data) {
   return 0;
 }
 
-/**
- * Enriches client WebSocket `setup` payload server-side with MASTER_VOICE_REALISM_PROMPT
- * and recommended Gemini Live VAD settings without requiring an APK update.
- */
 function enrichSetupPayload(parsed) {
   if (!parsed || !parsed.setup || typeof parsed.setup !== 'object') return parsed;
   const setup = parsed.setup;
@@ -246,24 +245,50 @@ function enrichSetupPayload(parsed) {
     ? setup.systemInstruction.parts
     : [];
   setup.systemInstruction = {
-    parts: [
-      ...existingSys,
-      { text: MASTER_VOICE_REALISM_PROMPT },
-    ],
+    parts: [...existingSys, { text: MASTER_VOICE_REALISM_PROMPT }],
   };
-
   if (!setup.realtimeInputConfig || typeof setup.realtimeInputConfig !== 'object') {
     setup.realtimeInputConfig = {};
   }
   if (!setup.realtimeInputConfig.automaticActivityDetection) {
-    setup.realtimeInputConfig.automaticActivityDetection = {
-      prefixPaddingMs: REMOTE_CONFIG.vad.prefixPaddingMs,
-      silenceDurationMs: REMOTE_CONFIG.vad.silenceDurationMs,
-      startOfSpeechSensitivity: REMOTE_CONFIG.vad.startOfSpeechSensitivity,
-      endOfSpeechSensitivity: REMOTE_CONFIG.vad.endOfSpeechSensitivity,
-    };
+    setup.realtimeInputConfig.automaticActivityDetection = { ...REMOTE_CONFIG.vad };
   }
   return parsed;
+}
+
+async function callGenerateWithFallback(env, transcript) {
+  const models = ['gemini-3.5-flash-lite', 'gemma-4-31b'];
+  const payload = {
+    contents: [
+      {
+        parts: [
+          {
+            text:
+              'Summarize this short phone call snippet into ONE warm, factual sentence under 160 characters for friend memory recall. No quotes or prefixes.\n\n' +
+              transcript,
+          },
+        ],
+      },
+    ],
+  };
+  for (const model of models) {
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      if (resp.ok) {
+        const json = await resp.json();
+        const text = json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+        if (text) return { model, summary: text.slice(0, 180) };
+      }
+    } catch (_) {}
+  }
+  return null;
 }
 
 export default {
@@ -285,7 +310,9 @@ export default {
     }
 
     if (url.pathname === '/config' && request.method === 'GET') {
-      return jsonResponse(REMOTE_CONFIG, 200);
+      return jsonResponse(REMOTE_CONFIG, 200, {
+        'Cache-Control': 'public, max-age=300, stale-while-revalidate=60',
+      });
     }
 
     if (!env.GEMINI_API_KEY) {
@@ -315,7 +342,6 @@ export default {
 
       const rl = checkDualRateLimit('live', caller, LIVE_LIMIT_PER_MIN);
       if (!rl.allowed) {
-        logEvent('warn', 'rate_limited', { path: '/live', authenticated: caller.authenticated });
         return jsonResponse(
           { error: 'Rate limit exceeded for /live' },
           429,
@@ -343,9 +369,7 @@ export default {
       }
 
       const upstream = upstreamResp.webSocket;
-      if (!upstream) {
-        return jsonResponse({ error: 'Upstream WebSocket connection failed' }, 502);
-      }
+      if (!upstream) return jsonResponse({ error: 'Upstream WebSocket connection failed' }, 502);
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
@@ -363,8 +387,7 @@ export default {
             secWindowStart = now;
             secFrameCount = 0;
           }
-          secFrameCount++;
-          if (secFrameCount > WS_FRAMES_PER_SEC) {
+          if (++secFrameCount > WS_FRAMES_PER_SEC) {
             server.send(JSON.stringify({ error: { code: 429, message: 'Frame rate limit exceeded' } }));
             server.close(1008, 'Rate limited');
             upstream.close(1000, 'Policy violation');
@@ -408,9 +431,7 @@ export default {
       });
 
       upstream.addEventListener('message', (event) => {
-        try {
-          if (server.readyState === 1) server.send(event.data);
-        } catch (_) {}
+        try { if (server.readyState === 1) server.send(event.data); } catch (_) {}
       });
       server.addEventListener('close', (e) => {
         try { upstream.close(e.code || 1000, e.reason || ''); } catch (_) {}
@@ -428,12 +449,38 @@ export default {
       return new Response(null, { status: 101, webSocket: client });
     }
 
+    if (url.pathname === '/summarize' && request.method === 'POST') {
+      const contentType = request.headers.get('Content-Type') || '';
+      if (!contentType.toLowerCase().includes('application/json')) {
+        return jsonResponse({ error: 'Content-Type must be application/json' }, 415);
+      }
+      const rl = checkDualRateLimit('sum', caller, GENERATE_LIMIT_PER_MIN);
+      if (!rl.allowed) {
+        return jsonResponse(
+          { error: 'Rate limit exceeded for /summarize' },
+          429,
+          { 'Retry-After': String(rl.retryAfterSec) },
+        );
+      }
+      const rawBody = await request.text();
+      if (new TextEncoder().encode(rawBody).length > 16 * 1024) {
+        return jsonResponse({ error: 'Transcript too large (max 16 KB)' }, 413);
+      }
+      let body;
+      try { body = JSON.parse(rawBody); } catch (_) { return jsonResponse({ error: 'Invalid JSON body' }, 400); }
+      if (hasForbiddenKeys(body) || typeof body.transcript !== 'string' || !body.transcript.trim()) {
+        return jsonResponse({ error: 'Invalid transcript field' }, 400);
+      }
+      const result = await callGenerateWithFallback(env, body.transcript.trim());
+      if (!result) return jsonResponse({ error: 'Summary generation unavailable' }, 502);
+      return jsonResponse(result, 200);
+    }
+
     if (url.pathname === '/generate' && request.method === 'POST') {
       const contentType = request.headers.get('Content-Type') || '';
       if (!contentType.toLowerCase().includes('application/json')) {
         return jsonResponse({ error: 'Content-Type must be application/json' }, 415);
       }
-
       const rl = checkDualRateLimit('gen', caller, GENERATE_LIMIT_PER_MIN);
       if (!rl.allowed) {
         return jsonResponse(
@@ -442,31 +489,19 @@ export default {
           { 'Retry-After': String(rl.retryAfterSec) },
         );
       }
-
       const contentLength = Number(request.headers.get('Content-Length') || '0');
       if (contentLength > MAX_GENERATE_BODY_BYTES) {
         return jsonResponse({ error: 'Payload too large (max 64 KB)' }, 413);
       }
-
       const rawBody = await request.text();
       if (new TextEncoder().encode(rawBody).length > MAX_GENERATE_BODY_BYTES) {
         return jsonResponse({ error: 'Payload too large (max 64 KB)' }, 413);
       }
-
       let body;
-      try {
-        body = JSON.parse(rawBody);
-      } catch (_) {
-        return jsonResponse({ error: 'Invalid JSON body' }, 400);
-      }
-      if (hasForbiddenKeys(body)) {
-        return jsonResponse({ error: 'Invalid payload keys' }, 400);
-      }
-
+      try { body = JSON.parse(rawBody); } catch (_) { return jsonResponse({ error: 'Invalid JSON body' }, 400); }
+      if (hasForbiddenKeys(body)) return jsonResponse({ error: 'Invalid payload keys' }, 400);
       const model = normalizeModelName(body.model || 'gemini-3.5-flash-lite');
-      if (!ALLOWED_GENERATE_MODELS.has(model)) {
-        return jsonResponse({ error: `Model not allowed: ${model}` }, 400);
-      }
+      if (!ALLOWED_GENERATE_MODELS.has(model)) return jsonResponse({ error: `Model not allowed: ${model}` }, 400);
 
       let upstreamResp;
       try {
