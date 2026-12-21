@@ -6,6 +6,8 @@ import '../../core/auth/auth_service.dart';
 import '../../core/config/app_config.dart';
 import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
+import '../history/call_history_screen.dart';
+import 'privacy_policy_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -228,6 +230,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                   ),
                 ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.history_rounded, color: FameTheme.accentCyan),
+              title: const Text('Call History & Memories'),
+              subtitle: const Text('Search or delete individual saved call memories'),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const CallHistoryScreen()),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.privacy_tip_outlined, color: FameTheme.accentGold),
+              title: const Text('Privacy Policy & AI Notice'),
+              subtitle: const Text('How audio, tokens, and local memories are handled'),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const PrivacyPolicyScreen()),
               ),
             ),
           ),
