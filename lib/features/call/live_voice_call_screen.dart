@@ -105,8 +105,18 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     }
   }
 
+  bool _isTinyZeroChunk(Uint8List bytes) {
+    if (bytes.length > 4) return false;
+    for (final b in bytes) {
+      if (b != 0) return false;
+    }
+    return true;
+  }
+
   Future<void> _feedPcmOutput(Uint8List bytes) async {
-    if (!_pcmOutputReady || _disposed || bytes.length < 2) return;
+    if (!_pcmOutputReady || _disposed || bytes.length < 2 || _isTinyZeroChunk(bytes)) {
+      return;
+    }
     try {
       final evenLen = bytes.length & ~1;
       final view = ByteData.sublistView(bytes, 0, evenLen);
