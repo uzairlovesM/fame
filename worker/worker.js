@@ -1,5 +1,5 @@
 /**
- * Fame Live Proxy — Cloudflare Worker v2.2.0 (Security Hardened)
+ * Fame Live Proxy — Cloudflare Worker v2.2.1 (Security Hardened)
  *
  * Defenses:
  * - GEMINI_API_KEY & FIREBASE_PROJECT_ID kept strictly server-side in Cloudflare Secrets.
@@ -8,6 +8,7 @@
  * - Per-socket WebSocket frame rate cap (120 frames/sec) & 256 KB frame size cap.
  * - Strict model allowlist + query-vs-setup model match enforcement.
  * - JSON Content-Type check (415) + recursive prototype-pollution key rejection.
+ * - Upstream try/catch on BOTH /live and /generate.
  * - Strict security headers (HSTS, nosniff, DENY, no-referrer, no-store, CSP none).
  * - Safe structured logging (never logs API keys, tokens, emails, or audio payloads).
  */
@@ -230,7 +231,7 @@ export default {
       return jsonResponse({
         ok: true,
         service: 'fame-live-proxy',
-        version: '2.2.0',
+        version: '2.2.1',
         authEnforced: Boolean(env.FIREBASE_PROJECT_ID),
         hasApiKey: Boolean(env.GEMINI_API_KEY),
         allowedLiveModels: Array.from(ALLOWED_LIVE_MODELS),
@@ -404,14 +405,20 @@ export default {
         return jsonResponse({ error: `Model not allowed: ${model}` }, 400);
       }
 
-      const upstreamResp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body.payload || {}),
-        },
-      );
+      let upstreamResp;
+      try {
+        upstreamResp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body.payload || {}),
+          },
+        );
+      } catch (err) {
+        logEvent('error', 'upstream_generate_fetch_failed', { message: err.message });
+        return jsonResponse({ error: 'Upstream generation unreachable' }, 502);
+      }
       const text = await upstreamResp.text();
       return new Response(text, {
         status: upstreamResp.status,
