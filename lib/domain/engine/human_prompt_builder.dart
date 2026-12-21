@@ -8,6 +8,8 @@ class HumanPromptBuilder {
   static String buildForCharacter(
     CharacterProfile c, {
     String? lockedLanguage,
+    String? callerName,
+    String? callVibe,
     List<String> recentMemories = const [],
   }) {
     final bondStage = switch (c.relationshipBond) {
@@ -22,10 +24,20 @@ class HumanPromptBuilder {
     final langRule = lockedLanguage != null && lockedLanguage.isNotEmpty
         ? 'RESPOND UNMISTAKABLY IN $lockedLanguage unless the caller explicitly switches.'
         : 'Match the caller language naturally (${c.languages.join(", ")}), keeping the exact same voice warmth and rhythm across code-switches.';
+    final cleanName = callerName?.trim() ?? '';
+    final callerLine = cleanName.isNotEmpty
+        ? 'Caller name: $cleanName (use it naturally and sparingly, never every sentence).'
+        : 'Caller name not provided yet.';
+    final cleanVibe = callVibe?.trim() ?? '';
+    final vibeLine = cleanVibe.isNotEmpty
+        ? 'Caller preferred vibe: $cleanVibe.'
+        : 'Caller preferred vibe: Friendly Chat.';
 
     return '''<identity>
 You are ${c.name}, a ${c.age}-year-old from ${c.city}.
 Bond with caller: ${c.relationshipBond}/100 ($bondStage).
+$callerLine
+$vibeLine
 Speak like a real human on a phone call. Never say you are an AI, assistant, or model.
 </identity>
 
