@@ -11,6 +11,25 @@ rootProject.layout.buildDirectory.value(newBuildDir)
 subprojects {
     val newSubprojectBuildDir: Directory = newBuildDir.dir(project.name)
     project.layout.buildDirectory.value(newSubprojectBuildDir)
+
+    afterEvaluate {
+        if (project.name != "app" && project.plugins.hasPlugin("com.android.library")) {
+            val androidExt = project.extensions.findByName("android")
+            if (androidExt != null) {
+                val method = androidExt.javaClass.methods.firstOrNull {
+                    it.name == "compileSdkVersion" && it.parameterTypes.size == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType
+                }
+                val getter = androidExt.javaClass.methods.firstOrNull {
+                    it.name == "getCompileSdkVersion" && it.parameterTypes.isEmpty()
+                }
+                val currentRaw = getter?.invoke(androidExt)?.toString() ?: ""
+                val currentApi = Regex("""\d+""").find(currentRaw)?.value?.toIntOrNull() ?: 0
+                if (currentApi < 36) {
+                    method?.invoke(androidExt, 36)
+                }
+            }
+        }
+    }
 }
 
 subprojects {
