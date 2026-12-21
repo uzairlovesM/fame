@@ -1,17 +1,50 @@
 /**
- * Fame Live Proxy — Cloudflare Worker v2.2.1 (Security Hardened)
+ * Fame Live Proxy — Cloudflare Worker v3.0.0 (Zero-APK-Update Backend + Security Hardened)
  *
- * Defenses:
- * - GEMINI_API_KEY & FIREBASE_PROJECT_ID kept strictly server-side in Cloudflare Secrets.
- * - Strict RS256 Firebase ID token verification (alg=RS256, typ=JWT when set, aud/iss/sub/exp/iat/auth_time).
- * - Dual rate limits (per-UID AND per-IP rolling 60s buckets) with stale key eviction.
- * - Per-socket WebSocket frame rate cap (120 frames/sec) & 256 KB frame size cap.
- * - Strict model allowlist + query-vs-setup model match enforcement.
- * - JSON Content-Type check (415) + recursive prototype-pollution key rejection.
- * - Upstream try/catch on BOTH /live and /generate.
- * - Strict security headers (HSTS, nosniff, DENY, no-referrer, no-store, CSP none).
- * - Safe structured logging (never logs API keys, tokens, emails, or audio payloads).
+ * Edit REMOTE_CONFIG or MASTER_VOICE_REALISM_PROMPT below and redeploy to update
+ * tones, anti-AI rules, VAD sensitivity, or active models for ALL installed apps
+ * instantly — ZERO APK rebuild required.
  */
+
+const REMOTE_CONFIG = {
+  configVersion: '3.0.0',
+  promptVersion: '2026-12-22-human-realism-v1',
+  maintenanceMode: false,
+  maintenanceMessage: '',
+  minAppVersion: '1.0.0',
+  defaultModel: 'gemini-4-live',
+  defaultThinkingLevel: 'HIGH',
+  activeModels: [
+    'gemini-4-live',
+    'gemini-3.8-live-extended-thinking',
+    'gemini-3.8-live',
+    'gemini-2.5-flash-native-audio-dialog',
+  ],
+  vad: {
+    prefixPaddingMs: 120,
+    silenceDurationMs: 650,
+    startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+    endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
+  },
+};
+
+const MASTER_VOICE_REALISM_PROMPT = `
+<server_voice_realism_overrides>
+You are on a live phone call, not writing an essay. Apply these audible behaviors on every turn:
+1. Audible human pacing: Use short spoken clauses, natural ellipses (...) for brief thinking pauses, and em-dashes (—) for gentle mid-thought pivots. Never output SSML tags like <break>.
+2. Controlled disfluency: Occasionally use light, natural fillers or a soft restart (e.g., "kal — nahi wait, parso") calibrated to the caller's energy. Crisp/hurried callers get fewer fillers and shorter turns; chatty callers get warmer pacing.
+3. Opener rotation: Never open two consecutive turns with the same acknowledgment (no back-to-back "Haan yaar", "Sure", or "Got it"). Start naturally with "So", "And", "But", "Acha", "Hmm", or a direct reaction.
+4. Calm emotion baseline: Stay steady and grounded. Never swing from excited to sad to laughing inside one sentence.
+5. Rapport before advice: When the caller shares a feeling or tough day, react warmly for 1–2 turns max before giving advice. If they give one-word answers, drop it and move on cleanly.
+6. Confusion recovery: If audio cuts out or seems unclear, say naturally: "Ek second, I missed that — dobara bolna?"
+7. Contrasting examples:
+   - BAD (AI): "Certainly! I understand you are tired. Here are three ways you can relax tonight."
+   - GOOD (Human): "Uff yaar... lamba din tha na? Chal kaam chhod ab, thoda paani ya chai pee ke chill kar."
+8. Strict anti-AI guardrails: Never mention being an AI, model, prompt, or assistant. Never read bullet points or numbered lists aloud. Never echo the caller's full question back to them.
+<recap>
+Stay unmistakably human, concise (1–3 spoken sentences unless asked to go deeper), steady in tone, and never repeat consecutive openers.
+</recap>
+</server_voice_realism_overrides>`.trim();
 
 const ALLOWED_LIVE_MODELS = new Set([
   'gemini-4-live',
@@ -135,33 +168,18 @@ async function verifyFirebaseIdToken(token, projectId) {
   const header = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(headerB64)));
   const payload = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(payloadB64)));
 
-  if (header.alg !== 'RS256' || !header.kid) {
-    throw new Error('Unsupported JWT algorithm');
-  }
-  if (header.typ && header.typ !== 'JWT') {
-    throw new Error('Invalid JWT typ');
-  }
+  if (header.alg !== 'RS256' || !header.kid) throw new Error('Unsupported JWT algorithm');
+  if (header.typ && header.typ !== 'JWT') throw new Error('Invalid JWT typ');
 
   const nowSec = Math.floor(Date.now() / 1000);
   if (payload.aud !== projectId) throw new Error('Invalid token audience');
-  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
-    throw new Error('Invalid token issuer');
-  }
-  if (
-    typeof payload.sub !== 'string' ||
-    payload.sub.length < 1 ||
-    payload.sub.length > 128
-  ) {
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) throw new Error('Invalid token issuer');
+  if (typeof payload.sub !== 'string' || payload.sub.length < 1 || payload.sub.length > 128) {
     throw new Error('Invalid subject');
   }
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
-    throw new Error('Token expired');
-  }
-  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
-    throw new Error('Invalid issued-at');
-  }
-  if (payload.exp - payload.iat > 3700) {
-    throw new Error('Token lifetime exceeds limit');
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) throw new Error('Token expired');
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300 || payload.exp - payload.iat > 3700) {
+    throw new Error('Invalid token lifetime');
   }
   if (typeof payload.auth_time === 'number' && payload.auth_time > nowSec + 300) {
     throw new Error('Invalid auth_time');
@@ -201,9 +219,7 @@ async function resolveCaller(request, url, env) {
 function checkDualRateLimit(prefix, caller, limit) {
   const ipLimit = checkRateLimit(`${prefix}:ip:${caller.ip}`, limit);
   if (!ipLimit.allowed) return ipLimit;
-  if (caller.uid) {
-    return checkRateLimit(`${prefix}:uid:${caller.uid}`, limit);
-  }
+  if (caller.uid) return checkRateLimit(`${prefix}:uid:${caller.uid}`, limit);
   return ipLimit;
 }
 
@@ -219,27 +235,68 @@ function frameByteLength(data) {
   return 0;
 }
 
+/**
+ * Enriches client WebSocket `setup` payload server-side with MASTER_VOICE_REALISM_PROMPT
+ * and recommended Gemini Live VAD settings without requiring an APK update.
+ */
+function enrichSetupPayload(parsed) {
+  if (!parsed || !parsed.setup || typeof parsed.setup !== 'object') return parsed;
+  const setup = parsed.setup;
+  const existingSys = setup.systemInstruction && Array.isArray(setup.systemInstruction.parts)
+    ? setup.systemInstruction.parts
+    : [];
+  setup.systemInstruction = {
+    parts: [
+      ...existingSys,
+      { text: MASTER_VOICE_REALISM_PROMPT },
+    ],
+  };
+
+  if (!setup.realtimeInputConfig || typeof setup.realtimeInputConfig !== 'object') {
+    setup.realtimeInputConfig = {};
+  }
+  if (!setup.realtimeInputConfig.automaticActivityDetection) {
+    setup.realtimeInputConfig.automaticActivityDetection = {
+      prefixPaddingMs: REMOTE_CONFIG.vad.prefixPaddingMs,
+      silenceDurationMs: REMOTE_CONFIG.vad.silenceDurationMs,
+      startOfSpeechSensitivity: REMOTE_CONFIG.vad.startOfSpeechSensitivity,
+      endOfSpeechSensitivity: REMOTE_CONFIG.vad.endOfSpeechSensitivity,
+    };
+  }
+  return parsed;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    if (request.method === 'OPTIONS') {
-      return jsonResponse({}, 204);
-    }
+    if (request.method === 'OPTIONS') return jsonResponse({}, 204);
 
     if (url.pathname === '/health') {
       return jsonResponse({
         ok: true,
         service: 'fame-live-proxy',
-        version: '2.2.1',
+        version: REMOTE_CONFIG.configVersion,
+        promptVersion: REMOTE_CONFIG.promptVersion,
         authEnforced: Boolean(env.FIREBASE_PROJECT_ID),
         hasApiKey: Boolean(env.GEMINI_API_KEY),
         allowedLiveModels: Array.from(ALLOWED_LIVE_MODELS),
       });
     }
 
+    if (url.pathname === '/config' && request.method === 'GET') {
+      return jsonResponse(REMOTE_CONFIG, 200);
+    }
+
     if (!env.GEMINI_API_KEY) {
       return jsonResponse({ error: 'GEMINI_API_KEY secret is not configured' }, 500);
+    }
+
+    if (REMOTE_CONFIG.maintenanceMode) {
+      return jsonResponse(
+        { error: REMOTE_CONFIG.maintenanceMessage || 'Service temporarily under maintenance.' },
+        503,
+      );
     }
 
     let caller;
@@ -266,7 +323,9 @@ export default {
         );
       }
 
-      const requestedModel = normalizeModelName(url.searchParams.get('model') || 'gemini-4-live');
+      const requestedModel = normalizeModelName(
+        url.searchParams.get('model') || REMOTE_CONFIG.defaultModel,
+      );
       if (!ALLOWED_LIVE_MODELS.has(requestedModel)) {
         return jsonResponse({ error: `Model not allowed: ${requestedModel}` }, 400);
       }
@@ -336,7 +395,10 @@ export default {
                 upstream.close(1000, 'Policy violation');
                 return;
               }
+              const enriched = enrichSetupPayload(parsed);
               setupSeen = true;
+              if (upstream.readyState === 1) upstream.send(JSON.stringify(enriched));
+              return;
             }
           }
           if (upstream.readyState === 1) upstream.send(event.data);
@@ -359,6 +421,7 @@ export default {
 
       logEvent('info', 'live_session_opened', {
         model: requestedModel,
+        promptVersion: REMOTE_CONFIG.promptVersion,
         authenticated: caller.authenticated,
       });
 
