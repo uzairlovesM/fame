@@ -1,5 +1,9 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fame/domain/engine/character_roster.dart';
+import 'package:fame/domain/engine/gemini_live_client.dart';
 import 'package:fame/domain/engine/human_prompt_builder.dart';
 import 'package:fame/domain/engine/model_router.dart';
 import 'package:fame/domain/engine/voice_state_machine.dart';
@@ -41,5 +45,73 @@ void main() {
     final f = VoiceWaveformFilter();
     expect(f.pushSample(0.9, VoiceCallState.thinking), 0.0);
     expect(f.pushSample(1.0, VoiceCallState.speaking), greaterThan(0.0));
+  });
+
+  test('GeminiLiveProxyClient parses setupComplete, goAway, resumption, and errors', () {
+    final setupEvent =
+        GeminiLiveProxyClient.parseServerMessage('{"setupComplete": {}}');
+    expect(setupEvent?.setupComplete, isTrue);
+
+    final goAwayEvent = GeminiLiveProxyClient.parseServerMessage(
+      '{"goAway": {"timeLeft": "30s"}}',
+    );
+    expect(goAwayEvent?.goAwayTimeLeft, '30s');
+
+    final resumeEvent = GeminiLiveProxyClient.parseServerMessage(
+      '{"sessionResumptionUpdate": {"newHandle": "handle-123", "resumable": true}}',
+    );
+    expect(resumeEvent?.sessionResumptionHandle, 'handle-123');
+    expect(resumeEvent?.sessionResumable, isTrue);
+
+    final errorEvent = GeminiLiveProxyClient.parseServerMessage(
+      '{"error": {"code": 429, "message": "Quota exceeded"}}',
+    );
+    expect(errorEvent?.errorMessage, 'Server error (429): Quota exceeded');
+  });
+
+  test('GeminiLiveProxyClient parses transcriptions, PCM audio, and turn signals', () {
+    final samplePcm = base64Encode(Uint8List.fromList(<int>[1, 2, 3, 4]));
+    final raw = jsonEncode(<String, dynamic>{
+      'serverContent': <String, dynamic>{
+        'interrupted': true,
+        'turnComplete': true,
+        'inputTranscription': <String, dynamic>{'text': 'Salam Aiman'},
+        'outputTranscription': <String, dynamic>{'text': 'Wa Alaikum Assalam'},
+        'modelTurn': <String, dynamic>{
+          'parts': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'inlineData': <String, dynamic>{
+                'mimeType': 'audio/pcm;rate=24000',
+                'data': samplePcm,
+              },
+            },
+          ],
+        },
+      },
+    });
+    final event = GeminiLiveProxyClient.parseServerMessage(raw);
+    expect(event?.interrupted, isTrue);
+    expect(event?.turnComplete, isTrue);
+    expect(event?.inputTranscription, 'Salam Aiman');
+    expect(event?.outputTranscription, 'Wa Alaikum Assalam');
+    expect(event?.transcriptText, 'Wa Alaikum Assalam');
+    expect(event?.audioPcm24k?.length, 4);
+  });
+
+  test('GeminiLiveProxyClient builds proxy and BYOK WebSocket URIs properly', () {
+    final proxyUri = GeminiLiveProxyClient.buildWebSocketUri(
+      modelId: 'gemini-4-live',
+      firebaseIdToken: 'jwt-abc',
+    );
+    expect(proxyUri.host, 'fame-live-proxy.waheed786dar.workers.dev');
+    expect(proxyUri.queryParameters['model'], 'gemini-4-live');
+    expect(proxyUri.queryParameters['token'], 'jwt-abc');
+
+    final byokUri = GeminiLiveProxyClient.buildWebSocketUri(
+      modelId: 'gemini-4-live',
+      directByokApiKey: 'AIzaTestKey123',
+    );
+    expect(byokUri.host, 'generativelanguage.googleapis.com');
+    expect(byokUri.queryParameters['key'], 'AIzaTestKey123');
   });
 }
