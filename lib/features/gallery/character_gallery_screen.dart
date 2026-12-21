@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/config/remote_config_service.dart';
 import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
 import '../../domain/engine/character_roster.dart';
@@ -20,7 +21,9 @@ class CharacterGalleryScreen extends StatefulWidget {
 class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
   _GenderFilter _filter = _GenderFilter.all;
   Map<String, int> _bondOverrides = const <String, int>{};
+  FameRemoteConfig _remoteConfig = const FameRemoteConfig();
   bool _appliedInitialVoicePref = false;
+  bool _bannerDismissed = false;
 
   @override
   void initState() {
@@ -32,9 +35,11 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
     try {
       final stored = await FameDatabase.instance.allBonds();
       final prefs = await FameDatabase.instance.getUserProfile();
+      final rc = await RemoteConfigService.instance.fetch();
       if (!mounted) return;
       setState(() {
         _bondOverrides = stored;
+        _remoteConfig = rc;
         if (!_appliedInitialVoicePref) {
           _appliedInitialVoicePref = true;
           _filter = switch (prefs.voicePreference) {
@@ -180,14 +185,18 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
                         borderRadius: BorderRadius.circular(14),
                       ),
                     ),
-                    onPressed: () async {
-                      Navigator.of(ctx).pop();
-                      await LiveVoiceCallScreen.open(context, character);
-                      await _loadState();
-                    },
+                    onPressed: _remoteConfig.maintenanceMode
+                        ? null
+                        : () async {
+                            Navigator.of(ctx).pop();
+                            await LiveVoiceCallScreen.open(context, character);
+                            await _loadState();
+                          },
                     icon: const Icon(Icons.call_rounded),
                     label: Text(
-                      'Start Voice Call with ${character.name}',
+                      _remoteConfig.maintenanceMode
+                          ? 'Service Under Maintenance'
+                          : 'Start Voice Call with ${character.name}',
                       style: const TextStyle(fontWeight: FontWeight.w800),
                     ),
                   ),
@@ -214,6 +223,12 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
       };
     }).toList();
 
+    final bannerText = _remoteConfig.maintenanceMode
+        ? (_remoteConfig.maintenanceMessage.isNotEmpty
+            ? _remoteConfig.maintenanceMessage
+            : 'Service is temporarily under maintenance.')
+        : (!_bannerDismissed ? _remoteConfig.announcementBanner : '');
+
     return Scaffold(
       appBar: AppBar(
         title: const Row(
@@ -227,16 +242,17 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
           ],
         ),
         actions: [
-          IconButton(
-            tooltip: 'Call History & Memories',
-            onPressed: () async {
-              await Navigator.of(context).push(
-                MaterialPageRoute<void>(builder: (_) => const CallHistoryScreen()),
-              );
-              await _loadState();
-            },
-            icon: const Icon(Icons.history_rounded, color: FameTheme.accentCyan),
-          ),
+          if (_remoteConfig.enableCallHistory)
+            IconButton(
+              tooltip: 'Call History & Memories',
+              onPressed: () async {
+                await Navigator.of(context).push(
+                  MaterialPageRoute<void>(builder: (_) => const CallHistoryScreen()),
+                );
+                await _loadState();
+              },
+              icon: const Icon(Icons.history_rounded, color: FameTheme.accentCyan),
+            ),
           IconButton(
             tooltip: 'Settings & Proxy Health',
             onPressed: () async {
@@ -251,6 +267,39 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
       ),
       body: Column(
         children: [
+          if (bannerText.trim().isNotEmpty)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(14, 4, 14, 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: _remoteConfig.maintenanceMode
+                    ? FameTheme.danger.withValues(alpha: 0.2)
+                    : FameTheme.accentViolet.withValues(alpha: 0.2),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: _remoteConfig.maintenanceMode
+                      ? FameTheme.danger.withValues(alpha: 0.5)
+                      : FameTheme.accentViolet.withValues(alpha: 0.5),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      bannerText,
+                      style: const TextStyle(color: FameTheme.ink, fontSize: 12),
+                    ),
+                  ),
+                  if (!_remoteConfig.maintenanceMode)
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => setState(() => _bannerDismissed = true),
+                      icon: const Icon(Icons.close_rounded, size: 16, color: FameTheme.muted),
+                    ),
+                ],
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: Row(
