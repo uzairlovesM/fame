@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../../core/config/app_config.dart';
@@ -49,7 +50,7 @@ class LiveServerEvent {
 
 /// Real-time WebSocket client communicating through Fame's Cloudflare Worker
 /// proxy so the developer's GEMINI_API_KEY never touches the client APK.
-/// Supports optional Firebase ID token auth and optional BYOK direct mode.
+/// Sends Firebase ID tokens via Authorization Bearer header (never in URL).
 class GeminiLiveProxyClient {
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _subscription;
@@ -67,6 +68,17 @@ class GeminiLiveProxyClient {
 
   void clearResumptionHandle() {
     _resumptionHandle = null;
+  }
+
+  /// Strips JWTs, API keys, and sensitive query parameters before showing errors.
+  static String sanitizeErrorMessage(Object error) {
+    var msg = error.toString();
+    msg = msg.replaceAll(RegExp(r'eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+'), '[REDACTED_TOKEN]');
+    msg = msg.replaceAll(RegExp(r'([?&](?:token|key)=)[^&\s\x27"]+'), r'$1[REDACTED]');
+    if (msg.length > 220) {
+      msg = '${msg.substring(0, 220)}...';
+    }
+    return msg;
   }
 
   /// Maps user-facing language labels to BCP-47 speechConfig language codes.
@@ -88,25 +100,43 @@ class GeminiLiveProxyClient {
     };
   }
 
-  /// Builds the WebSocket URI for either proxy mode (default) or BYOK direct mode.
+  /// Ensures `wss://` / `ws://` URIs always carry an explicit port (443/80)
+  /// to avoid the Dart SDK `:0` port bug in `io.WebSocket.connect`.
+  static Uri ensureExplicitPort(Uri uri) {
+    if (uri.hasPort) return uri;
+    final defaultPort = uri.scheme == 'wss' || uri.scheme == 'https' ? 443 : 80;
+    return uri.replace(port: defaultPort);
+  }
+
+  /// Builds the WebSocket URI for proxy mode (default, token sent via header)
+  /// or BYOK direct mode.
   static Uri buildWebSocketUri({
     required String modelId,
     String? firebaseIdToken,
     String? directByokApiKey,
+    bool includeTokenInQuery = false,
   }) {
     final trimmedByok = directByokApiKey?.trim() ?? '';
     if (trimmedByok.isNotEmpty) {
-      return Uri.parse(
-        'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent'
-        '?key=${Uri.encodeQueryComponent(trimmedByok)}',
+      return ensureExplicitPort(
+        Uri(
+          scheme: 'wss',
+          host: 'generativelanguage.googleapis.com',
+          port: 443,
+          path: '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+          queryParameters: <String, String>{'key': trimmedByok},
+        ),
       );
     }
+    final base = ensureExplicitPort(Uri.parse(AppConfig.proxyLiveWsUrl));
     final params = <String, String>{
       'model': modelId,
-      if (firebaseIdToken != null && firebaseIdToken.trim().isNotEmpty)
+      if (includeTokenInQuery &&
+          firebaseIdToken != null &&
+          firebaseIdToken.trim().isNotEmpty)
         'token': firebaseIdToken.trim(),
     };
-    return Uri.parse(AppConfig.proxyLiveWsUrl).replace(queryParameters: params);
+    return base.replace(port: 443, queryParameters: params);
   }
 
   /// Pure JSON parser exposed for deterministic unit testing of Live API fixtures.
@@ -119,7 +149,9 @@ class GeminiLiveProxyClient {
         final code = topError['code'];
         final message = (topError['message'] as String?) ?? 'Unknown server error';
         return LiveServerEvent(
-          errorMessage: code != null ? 'Server error ($code): $message' : message,
+          errorMessage: sanitizeErrorMessage(
+            code != null ? 'Server error ($code): $message' : message,
+          ),
         );
       }
 
@@ -182,7 +214,9 @@ class GeminiLiveProxyClient {
         turnComplete: turnComplete,
       );
     } on Object catch (e) {
-      return LiveServerEvent(errorMessage: 'Malformed server frame: $e');
+      return LiveServerEvent(
+        errorMessage: 'Malformed server frame: ${sanitizeErrorMessage(e)}',
+      );
     }
   }
 
@@ -204,12 +238,26 @@ class GeminiLiveProxyClient {
     }
     _phase = LiveSessionPhase.connecting;
 
+    final trimmedByok = directByokApiKey?.trim() ?? '';
+    final isByok = trimmedByok.isNotEmpty;
+    final trimmedToken = firebaseIdToken?.trim() ?? '';
+
     final wsUri = buildWebSocketUri(
       modelId: modelId,
-      firebaseIdToken: firebaseIdToken,
-      directByokApiKey: directByokApiKey,
+      directByokApiKey: isByok ? trimmedByok : null,
+      includeTokenInQuery: false,
     );
-    final channel = WebSocketChannel.connect(wsUri);
+
+    final headers = <String, dynamic>{
+      if (!isByok && trimmedToken.isNotEmpty)
+        'Authorization': 'Bearer $trimmedToken',
+    };
+
+    final channel = IOWebSocketChannel.connect(
+      wsUri,
+      headers: headers.isEmpty ? null : headers,
+      connectTimeout: handshakeTimeout,
+    );
     await channel.ready.timeout(handshakeTimeout);
     _channel = channel;
 
@@ -219,7 +267,8 @@ class GeminiLiveProxyClient {
       recentMemories: recentMemories,
     );
     final languageCode = resolveLanguageCode(character, lockedLanguage);
-    final activeResumeHandle = resetResumption ? null : (resumeHandle ?? _resumptionHandle);
+    final activeResumeHandle =
+        resetResumption ? null : (resumeHandle ?? _resumptionHandle);
 
     final setupPayload = <String, dynamic>{
       'setup': <String, dynamic>{
@@ -266,7 +315,7 @@ class GeminiLiveProxyClient {
           _events.add(
             LiveServerEvent(
               errorMessage:
-                  'Connection error ($error). Try failover to ${ModelRouter.nextFailoverModel(modelId)}.',
+                  'Connection error (${sanitizeErrorMessage(error)}). Try failover to ${ModelRouter.nextFailoverModel(modelId)}.',
             ),
           );
         }
