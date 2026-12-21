@@ -1,0 +1,8 @@
+name = "fame-live-proxy"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Set FIREBASE_PROJECT_ID in Cloudflare Worker Dashboard -> Settings -> Variables
+# to enforce strict RS256 Firebase ID token verification on /live and /generate.
+# Never store GEMINI_API_KEY in this file; keep it in Cloudflare Encrypted Secrets.
