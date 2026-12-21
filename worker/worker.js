@@ -1,12 +1,13 @@
 /**
- * Fame Live Proxy — Cloudflare Worker v2.0.0
+ * Fame Live Proxy — Cloudflare Worker v2.1.0
  *
  * Security & Reliability:
  * - Keeps GEMINI_API_KEY strictly server-side in Cloudflare Secrets.
  * - Optional RS256 Firebase ID token verification (enforced when env.FIREBASE_PROJECT_ID is set).
- * - Per-user (or per-IP fallback) rolling 60s rate limits (10 /live, 30 /generate).
+ * - Per-user (or per-IP fallback) rolling 60s rate limits (10 /live, 30 /generate) with stale eviction.
  * - Strict server-side model allowlist enforced on BOTH query string AND WebSocket setup.model.
- * - 64 KB payload limit on /generate.
+ * - 64 KB payload limit on /generate and 256 KB per-frame cap on /live WebSocket messages.
+ * - Try/catch around upstream WebSocket handshake + readyState checks.
  * - Safe structured JSON logging (never logs API keys, tokens, or audio payloads).
  */
 
@@ -30,6 +31,8 @@ const ALLOWED_GENERATE_MODELS = new Set([
 const LIVE_LIMIT_PER_MIN = 10;
 const GENERATE_LIMIT_PER_MIN = 30;
 const MAX_GENERATE_BODY_BYTES = 64 * 1024;
+const MAX_WS_FRAME_BYTES = 256 * 1024;
+const MAX_RATE_BUCKET_KEYS = 5000;
 const GOOGLE_CERTS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 
@@ -61,8 +64,21 @@ function logEvent(level, event, meta = {}) {
   );
 }
 
+function pruneRateBuckets(now, windowMs) {
+  if (rateBuckets.size < MAX_RATE_BUCKET_KEYS) return;
+  for (const [k, timestamps] of rateBuckets.entries()) {
+    const fresh = timestamps.filter((ts) => now - ts < windowMs);
+    if (fresh.length === 0) {
+      rateBuckets.delete(k);
+    } else {
+      rateBuckets.set(k, fresh);
+    }
+  }
+}
+
 function checkRateLimit(key, limit, windowMs = 60_000) {
   const now = Date.now();
+  pruneRateBuckets(now, windowMs);
   const bucket = rateBuckets.get(key) || [];
   const fresh = bucket.filter((ts) => now - ts < windowMs);
   if (fresh.length >= limit) {
@@ -153,6 +169,13 @@ function normalizeModelName(raw) {
   return raw.replace(/^models\//, '').trim();
 }
 
+function frameByteLength(data) {
+  if (typeof data === 'string') return new TextEncoder().encode(data).length;
+  if (data instanceof ArrayBuffer) return data.byteLength;
+  if (ArrayBuffer.isView(data)) return data.byteLength;
+  return 0;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -165,7 +188,7 @@ export default {
       return jsonResponse({
         ok: true,
         service: 'fame-live-proxy',
-        version: '2.0.0',
+        version: '2.1.0',
         authEnforced: Boolean(env.FIREBASE_PROJECT_ID),
         hasApiKey: Boolean(env.GEMINI_API_KEY),
         allowedLiveModels: Array.from(ALLOWED_LIVE_MODELS),
@@ -209,9 +232,16 @@ export default {
         `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` +
         `?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
 
-      const upstreamResp = await fetch(upstreamUrl, {
-        headers: { Upgrade: 'websocket' },
-      });
+      let upstreamResp;
+      try {
+        upstreamResp = await fetch(upstreamUrl, {
+          headers: { Upgrade: 'websocket' },
+        });
+      } catch (err) {
+        logEvent('error', 'upstream_ws_fetch_failed', { message: err.message });
+        return jsonResponse({ error: 'Upstream WebSocket unreachable' }, 502);
+      }
+
       const upstream = upstreamResp.webSocket;
       if (!upstream) {
         return jsonResponse({ error: 'Upstream WebSocket connection failed' }, 502);
@@ -227,6 +257,16 @@ export default {
 
       server.addEventListener('message', (event) => {
         try {
+          if (frameByteLength(event.data) > MAX_WS_FRAME_BYTES) {
+            server.send(
+              JSON.stringify({
+                error: { code: 413, message: 'WebSocket frame exceeds 256 KB cap' },
+              }),
+            );
+            server.close(1009, 'Frame too large');
+            upstream.close(1000, 'Policy violation');
+            return;
+          }
           if (!setupSeen && typeof event.data === 'string') {
             const parsed = JSON.parse(event.data);
             if (parsed && parsed.setup) {
@@ -247,7 +287,9 @@ export default {
               setupSeen = true;
             }
           }
-          upstream.send(event.data);
+          if (upstream.readyState === 1) {
+            upstream.send(event.data);
+          }
         } catch (err) {
           logEvent('error', 'ws_client_forward_error', { message: err.message });
         }
@@ -255,7 +297,9 @@ export default {
 
       upstream.addEventListener('message', (event) => {
         try {
-          server.send(event.data);
+          if (server.readyState === 1) {
+            server.send(event.data);
+          }
         } catch (_) {}
       });
 
