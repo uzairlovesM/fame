@@ -36,11 +36,18 @@ void main() {
     final prompt = HumanPromptBuilder.buildForCharacter(
       CharacterRoster.defaults.first,
       lockedLanguage: 'Urdu',
+      callerName: 'Uzair',
+      callVibe: 'Late-Night Listener',
       recentMemories: const ['Talked about late-night coding'],
     );
-    expect(prompt.contains('<voice_and_style>'), isTrue);
-    expect(prompt.contains('RESPOND UNMISTAKABLY IN Urdu'), isTrue);
+    expect(prompt.contains('<audible_behaviors>'), isTrue);
+    expect(prompt.contains('<contrasting_examples>'), isTrue);
+    expect(prompt.contains('<recap>'), isTrue);
+    expect(prompt.contains('Caller name: Uzair'), isTrue);
+    expect(prompt.contains('Late-Night Listener'), isTrue);
+    expect(prompt.contains('UNMISTAKABLY IN Urdu'), isTrue);
     expect(prompt.contains('late-night coding'), isTrue);
+    expect(prompt.indexOf('<identity>'), lessThan(prompt.indexOf('<recap>')));
   });
 
   test('VoiceWaveformFilter pre-fills bars and ignores noise while thinking', () {
