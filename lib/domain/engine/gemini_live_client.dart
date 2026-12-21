@@ -65,6 +65,10 @@ class GeminiLiveProxyClient {
   bool get isConnected => _channel != null;
   bool get isReadyForAudio => _phase == LiveSessionPhase.active;
 
+  void clearResumptionHandle() {
+    _resumptionHandle = null;
+  }
+
   /// Maps user-facing language labels to BCP-47 speechConfig language codes.
   static String resolveLanguageCode(
     CharacterProfile character,
@@ -191,9 +195,13 @@ class GeminiLiveProxyClient {
     String? firebaseIdToken,
     String? directByokApiKey,
     String? resumeHandle,
+    bool resetResumption = false,
     Duration handshakeTimeout = const Duration(seconds: 12),
   }) async {
     await disconnect();
+    if (resetResumption) {
+      _resumptionHandle = null;
+    }
     _phase = LiveSessionPhase.connecting;
 
     final wsUri = buildWebSocketUri(
@@ -211,7 +219,7 @@ class GeminiLiveProxyClient {
       recentMemories: recentMemories,
     );
     final languageCode = resolveLanguageCode(character, lockedLanguage);
-    final activeResumeHandle = resumeHandle ?? _resumptionHandle;
+    final activeResumeHandle = resetResumption ? null : (resumeHandle ?? _resumptionHandle);
 
     final setupPayload = <String, dynamic>{
       'setup': <String, dynamic>{
