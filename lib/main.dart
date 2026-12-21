@@ -1,13 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'core/auth/auth_service.dart';
 import 'core/config/app_config.dart';
 import 'core/theme/fame_theme.dart';
+import 'features/auth/auth_gate_screen.dart';
 import 'features/gallery/character_gallery_screen.dart';
 import 'features/intro/cinematic_intro_screen.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await AuthService.instance.initializeSafely();
   runApp(const ProviderScope(child: FameApp()));
 }
 
@@ -31,7 +34,9 @@ class _FameAppState extends State<FameApp> {
           ? CinematicIntroScreen(
               onFinished: () => setState(() => _showIntro = false),
             )
-          : const CharacterGalleryScreen(),
+          : const AuthGateScreen(
+              child: CharacterGalleryScreen(),
+            ),
     );
   }
 }
