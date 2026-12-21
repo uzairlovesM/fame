@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fame/core/auth/auth_service.dart';
 import 'package:fame/domain/engine/character_roster.dart';
 import 'package:fame/domain/engine/gemini_live_client.dart';
 import 'package:fame/domain/engine/human_prompt_builder.dart';
@@ -41,8 +43,9 @@ void main() {
     expect(prompt.contains('late-night coding'), isTrue);
   });
 
-  test('VoiceWaveformFilter ignores noise while thinking and smooths speech', () {
+  test('VoiceWaveformFilter pre-fills bars and ignores noise while thinking', () {
     final f = VoiceWaveformFilter();
+    expect(f.bars.length, 28);
     expect(f.pushSample(0.9, VoiceCallState.thinking), 0.0);
     expect(f.pushSample(1.0, VoiceCallState.speaking), greaterThan(0.0));
   });
@@ -98,7 +101,12 @@ void main() {
     expect(event?.audioPcm24k?.length, 4);
   });
 
-  test('GeminiLiveProxyClient builds proxy and BYOK WebSocket URIs properly', () {
+  test('GeminiLiveProxyClient resolves languageCode and builds proxy/BYOK URIs', () {
+    final aiman = CharacterRoster.byId('aiman');
+    expect(GeminiLiveProxyClient.resolveLanguageCode(aiman, null), 'ur-PK');
+    expect(GeminiLiveProxyClient.resolveLanguageCode(aiman, 'English'), 'en-US');
+    expect(GeminiLiveProxyClient.resolveLanguageCode(aiman, 'Arabic'), 'ar-SA');
+
     final proxyUri = GeminiLiveProxyClient.buildWebSocketUri(
       modelId: 'gemini-4-live',
       firebaseIdToken: 'jwt-abc',
@@ -113,5 +121,20 @@ void main() {
     );
     expect(byokUri.host, 'generativelanguage.googleapis.com');
     expect(byokUri.queryParameters['key'], 'AIzaTestKey123');
+  });
+
+  test('AuthService enforces password strength and anti-enumeration error mapping', () {
+    expect(AuthService.isPasswordStrong('weak'), isFalse);
+    expect(AuthService.isPasswordStrong('lowercase1'), isFalse);
+    expect(AuthService.isPasswordStrong('UPPERCASE1'), isFalse);
+    expect(AuthService.isPasswordStrong('NoDigitsHere'), isFalse);
+    expect(AuthService.isPasswordStrong('StrongPass1'), isTrue);
+
+    final userNotFound =
+        AuthService.genericAuthErrorMessage(FirebaseAuthException(code: 'user-not-found'));
+    final wrongPass =
+        AuthService.genericAuthErrorMessage(FirebaseAuthException(code: 'wrong-password'));
+    expect(userNotFound, wrongPass);
+    expect(userNotFound, 'Invalid email or password.');
   });
 }
