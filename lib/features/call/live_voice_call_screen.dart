@@ -53,11 +53,13 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   bool _muted = false;
   bool _showCaptions = true;
   bool _autoBargeIn = true;
+  bool _usingByokDirect = false;
   String _caption = 'Connecting through secure edge proxy...';
   String _lastTranscriptSnippet = '';
   int _elapsedSec = 0;
   int _receivedPcmBytes = 0;
   bool _savedCallRecord = false;
+  bool _disposed = false;
 
   Timer? _clock;
   Timer? _waveTimer;
@@ -85,14 +87,14 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           : (_state == VoiceCallState.listening && !_muted ? 0.24 : 0.0);
       setState(() => _filter.pushSample(raw, _state));
     });
-    _startSession();
+    _startSession(resetResumption: true);
   }
 
   Future<void> _stopMicCapture() async {
     await _micSub?.cancel();
     _micSub = null;
     try {
-      if (await _recorder.isRecording()) {
+      if (!_disposed && await _recorder.isRecording()) {
         await _recorder.stop();
       }
     } on Object catch (_) {}
@@ -100,6 +102,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
 
   Future<void> _startMicCapture() async {
     await _stopMicCapture();
+    if (_disposed) return;
     try {
       final granted = await _recorder.hasPermission();
       if (!granted) {
@@ -136,7 +139,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     }
   }
 
-  Future<void> _startSession() async {
+  Future<void> _startSession({bool resetResumption = false}) async {
     await _stopMicCapture();
     if (!mounted) return;
     setState(() {
@@ -200,8 +203,10 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       try {
         byokKey = await _storage.read(key: _byokStorageKey);
       } on Object catch (_) {}
+      final isByok = byokKey != null && byokKey.trim().isNotEmpty;
 
-      final firebaseIdToken = await AuthService.instance.getIdToken();
+      final firebaseIdToken =
+          isByok ? null : await AuthService.instance.getIdToken();
 
       List<String> recentMemories = const <String>[];
       try {
@@ -217,9 +222,11 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
         recentMemories: recentMemories,
         firebaseIdToken: firebaseIdToken,
         directByokApiKey: byokKey,
+        resetResumption: resetResumption,
       );
       if (!mounted) return;
       setState(() {
+        _usingByokDirect = isByok;
         _caption = 'Waiting for Live session setup confirmation...';
       });
     } on Object catch (e) {
@@ -259,16 +266,21 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     HapticFeedback.lightImpact();
     final next = ModelRouter.nextFailoverModel(_activeModel);
     setState(() => _activeModel = next);
-    _startSession();
+    _startSession(resetResumption: true);
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _clock?.cancel();
     _waveTimer?.cancel();
     _sub?.cancel();
-    _stopMicCapture();
-    _recorder.dispose();
+    final micSub = _micSub;
+    _micSub = null;
+    micSub?.cancel();
+    _recorder.stop().catchError((Object _) => null).whenComplete(() {
+      _recorder.dispose();
+    });
     _client.dispose();
     super.dispose();
   }
@@ -315,7 +327,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Text(
-                          '$_activeModel · ${_thinking.apiValue}',
+                          '$_activeModel · ${_thinking.apiValue} · ${_usingByokDirect ? 'BYOK' : 'Proxy'}',
                           style: const TextStyle(color: FameTheme.accentCyan, fontSize: 11),
                         ),
                       ),
@@ -413,7 +425,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                         onPressed: () {
                           final idx = (_thinking.index + 1) % ThinkingLevel.values.length;
                           setState(() => _thinking = ThinkingLevel.values[idx]);
-                          _startSession();
+                          _startSession(resetResumption: true);
                         },
                       ),
                       ActionChip(
@@ -422,7 +434,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                           final langs = <String?>[null, ...widget.character.languages];
                           final cur = langs.indexOf(_lockedLanguage);
                           setState(() => _lockedLanguage = langs[(cur + 1) % langs.length]);
-                          _startSession();
+                          _startSession(resetResumption: true);
                         },
                       ),
                       ActionChip(
