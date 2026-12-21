@@ -1,11 +1,3 @@
-/**
- * Fame Live Proxy — Cloudflare Worker v3.1.0 (Zero-APK-Update Backend + Security Hardened)
- *
- * Edit REMOTE_CONFIG or MASTER_VOICE_REALISM_PROMPT below and redeploy to update
- * tones, banners, feature flags, VAD sensitivity, or active models for ALL installed apps
- * instantly — ZERO APK rebuild required.
- */
-
 const REMOTE_CONFIG = {
   configVersion: '3.1.0',
   promptVersion: '2026-12-22-human-realism-v1',
@@ -15,28 +7,11 @@ const REMOTE_CONFIG = {
   minAppVersion: '1.0.0',
   defaultModel: 'gemini-4-live',
   defaultThinkingLevel: 'HIGH',
-  featureFlags: {
-    enableByok: true,
-    enableGuestLogin: true,
-    enableCallHistory: true,
-    autoFailover: true,
-  },
-  activeModels: [
-    'gemini-4-live',
-    'gemini-3.8-live-extended-thinking',
-    'gemini-3.8-live',
-    'gemini-2.5-flash-native-audio-dialog',
-  ],
-  vad: {
-    prefixPaddingMs: 120,
-    silenceDurationMs: 650,
-    startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
-    endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
-  },
+  featureFlags: { enableByok: true, enableGuestLogin: true, enableCallHistory: true, autoFailover: true },
+  activeModels: ['gemini-4-live','gemini-3.8-live-extended-thinking','gemini-3.8-live','gemini-2.5-flash-native-audio-dialog'],
+  vad: { prefixPaddingMs: 120, silenceDurationMs: 650, startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH', endOfSpeechSensitivity: 'END_SENSITIVITY_LOW' },
 };
-
-const MASTER_VOICE_REALISM_PROMPT = `
-<server_voice_realism_overrides>
+const MASTER_VOICE_REALISM_PROMPT = `<server_voice_realism_overrides>
 You are on a live phone call, not writing an essay. Apply these audible behaviors on every turn:
 1. Audible human pacing: Use short spoken clauses, natural ellipses (...) for brief thinking pauses, and em-dashes (—) for gentle mid-thought pivots. Never output SSML tags like <break>.
 2. Controlled disfluency: Occasionally use light, natural fillers or a soft restart (e.g., "kal — nahi wait, parso") calibrated to the caller's energy. Crisp/hurried callers get fewer fillers and shorter turns; chatty callers get warmer pacing.
@@ -51,25 +26,10 @@ You are on a live phone call, not writing an essay. Apply these audible behavior
 <recap>
 Stay unmistakably human, concise (1–3 spoken sentences unless asked to go deeper), steady in tone, and never repeat consecutive openers.
 </recap>
-</server_voice_realism_overrides>`.trim();
-
-const ALLOWED_LIVE_MODELS = new Set([
-  'gemini-4-live',
-  'gemini-3.8-live-extended-thinking',
-  'gemini-3.8-live',
-  'gemini-2.5-flash-native-audio-dialog',
-  'gemini-transcribe-live-1',
-  'gemini-4-live-translate',
-]);
-
-const ALLOWED_GENERATE_MODELS = new Set([
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemma-4-31b',
-  'gemma-4-26b',
-  'gemini-decision-2',
-]);
-
+</server_voice_realism_overrides>`;
+const ALLOWED_LIVE_MODELS = new Set(['gemini-4-live','gemini-3.8-live-extended-thinking','gemini-3.8-live','gemini-2.5-flash-native-audio-dialog','gemini-transcribe-live-1','gemini-4-live-translate']);
+const ALLOWED_GENERATE_MODELS = new Set(['gemini-3.5-flash-lite','gemini-3.1-flash-lite','gemma-4-31b','gemma-4-26b','gemini-decision-2']);
+const UPSTREAM_LIVE_URL = 'https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 const SECURITY_HEADERS = {
   'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
   'X-Content-Type-Options': 'nosniff',
@@ -81,206 +41,105 @@ const SECURITY_HEADERS = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization',
 };
-
-const LIVE_LIMIT_PER_MIN = 10;
-const GENERATE_LIMIT_PER_MIN = 30;
-const WS_FRAMES_PER_SEC = 120;
-const MAX_GENERATE_BODY_BYTES = 64 * 1024;
-const MAX_WS_FRAME_BYTES = 256 * 1024;
-const MAX_RATE_BUCKET_KEYS = 5000;
+const LIVE_LIMIT_PER_MIN = 10, GENERATE_LIMIT_PER_MIN = 30, WS_FRAMES_PER_SEC = 120;
+const MAX_GENERATE_BODY_BYTES = 64 * 1024, MAX_WS_FRAME_BYTES = 256 * 1024, MAX_RATE_BUCKET_KEYS = 5000;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const GOOGLE_CERTS_URL =
-  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
-
+const GOOGLE_CERTS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 const rateBuckets = new Map();
-let cachedJwks = null;
-let cachedJwksExpiry = 0;
+let cachedJwks = null, cachedJwksExpiry = 0;
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      ...SECURITY_HEADERS,
-      ...extraHeaders,
-    },
-  });
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', ...SECURITY_HEADERS, ...extraHeaders } });
 }
-
-function logEvent(level, event, meta = {}) {
-  console.log(JSON.stringify({ ts: new Date().toISOString(), level, event, ...meta }));
+function redactSecrets(input, env = null, maxLen = 400) {
+  let s = String(input ?? '');
+  if (env && env.GEMINI_API_KEY) {
+    s = s.split(env.GEMINI_API_KEY).join('[REDACTED]');
+    s = s.split(encodeURIComponent(env.GEMINI_API_KEY)).join('[REDACTED]');
+  }
+  s = s.replace(/([?&]key=)[^&#\s"']+/gi, '$1[REDACTED]');
+  s = s.replace(/AIza[0-9A-Za-z_\-]{20,}/g, '[REDACTED_API_KEY]');
+  s = s.replace(/(Bearer\s+)[A-Za-z0-9._\-]+/gi, '$1[REDACTED]');
+  return s.slice(0, maxLen);
 }
-
+function logEvent(level, event, meta = {}) { console.log(JSON.stringify({ ts: new Date().toISOString(), level, event, ...meta })); }
 function pruneRateBuckets(now, windowMs) {
   if (rateBuckets.size < MAX_RATE_BUCKET_KEYS) return;
-  for (const [k, timestamps] of rateBuckets.entries()) {
-    const fresh = timestamps.filter((ts) => now - ts < windowMs);
-    if (fresh.length === 0) rateBuckets.delete(k);
-    else rateBuckets.set(k, fresh);
-  }
+  for (const [k, ts] of rateBuckets.entries()) { const f = ts.filter((t) => now - t < windowMs); if (!f.length) rateBuckets.delete(k); else rateBuckets.set(k, f); }
 }
-
 function checkRateLimit(key, limit, windowMs = 60_000) {
-  const now = Date.now();
-  pruneRateBuckets(now, windowMs);
-  const bucket = rateBuckets.get(key) || [];
-  const fresh = bucket.filter((ts) => now - ts < windowMs);
-  if (fresh.length >= limit) {
-    const retryAfterSec = Math.max(1, Math.ceil((fresh[0] + windowMs - now) / 1000));
-    rateBuckets.set(key, fresh);
-    return { allowed: false, retryAfterSec };
-  }
-  fresh.push(now);
-  rateBuckets.set(key, fresh);
-  return { allowed: true, retryAfterSec: 0 };
+  const now = Date.now(); pruneRateBuckets(now, windowMs);
+  const f = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+  if (f.length >= limit) { rateBuckets.set(key, f); return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((f[0] + windowMs - now) / 1000)) }; }
+  f.push(now); rateBuckets.set(key, f); return { allowed: true, retryAfterSec: 0 };
 }
-
-function hasForbiddenKeys(value, depth = 0) {
-  if (depth > 16) return true;
-  if (value === null || typeof value !== 'object') return false;
-  if (Array.isArray(value)) return value.some((item) => hasForbiddenKeys(item, depth + 1));
-  for (const key of Object.keys(value)) {
-    if (FORBIDDEN_KEYS.has(key) || hasForbiddenKeys(value[key], depth + 1)) return true;
-  }
+function hasForbiddenKeys(v, d = 0) {
+  if (d > 16) return true;
+  if (v === null || typeof v !== 'object') return false;
+  if (Array.isArray(v)) return v.some((i) => hasForbiddenKeys(i, d + 1));
+  for (const k of Object.keys(v)) { if (FORBIDDEN_KEYS.has(k) || hasForbiddenKeys(v[k], d + 1)) return true; }
   return false;
 }
-
-function base64UrlToUint8Array(str) {
-  const padded = str.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(str.length / 4) * 4, '=');
-  const bin = atob(padded);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
+function b64url(s) {
+  const p = s.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(s.length / 4) * 4, '=');
+  const b = atob(p), o = new Uint8Array(b.length);
+  for (let i = 0; i < b.length; i++) o[i] = b.charCodeAt(i);
+  return o;
 }
-
-async function getGoogleJwks() {
-  const now = Date.now();
-  if (cachedJwks && now < cachedJwksExpiry) return cachedJwks;
-  const resp = await fetch(GOOGLE_CERTS_URL);
-  if (!resp.ok) throw new Error('Failed to fetch Firebase JWKS');
-  const data = await resp.json();
-  cachedJwks = data.keys || [];
-  cachedJwksExpiry = now + 3600 * 1000;
-  return cachedJwks;
+async function getJwks() {
+  const now = Date.now(); if (cachedJwks && now < cachedJwksExpiry) return cachedJwks;
+  const r = await fetch(GOOGLE_CERTS_URL); if (!r.ok) throw new Error('JWKS fetch failed');
+  const d = await r.json(); cachedJwks = d.keys || []; cachedJwksExpiry = now + 3600_000; return cachedJwks;
 }
-
-async function verifyFirebaseIdToken(token, projectId) {
-  if (!token || token.length > 4096) throw new Error('Missing or oversized token');
-  const parts = token.split('.');
-  if (parts.length !== 3) throw new Error('Malformed JWT');
-  const [headerB64, payloadB64, sigB64] = parts;
-  const header = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(headerB64)));
-  const payload = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(payloadB64)));
-
-  if (header.alg !== 'RS256' || !header.kid) throw new Error('Unsupported JWT algorithm');
-  if (header.typ && header.typ !== 'JWT') throw new Error('Invalid JWT typ');
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (payload.aud !== projectId) throw new Error('Invalid token audience');
-  if (payload.iss !== `https://securetoken.google.com/${projectId}`) throw new Error('Invalid token issuer');
-  if (typeof payload.sub !== 'string' || payload.sub.length < 1 || payload.sub.length > 128) {
-    throw new Error('Invalid subject');
-  }
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) throw new Error('Token expired');
-  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300 || payload.exp - payload.iat > 3700) {
-    throw new Error('Invalid token lifetime');
-  }
-  if (typeof payload.auth_time === 'number' && payload.auth_time > nowSec + 300) {
-    throw new Error('Invalid auth_time');
-  }
-
-  const jwks = await getGoogleJwks();
-  const jwk = jwks.find((k) => k.kid === header.kid);
-  if (!jwk) throw new Error('Signing key not found');
-
-  const cryptoKey = await crypto.subtle.importKey(
-    'jwk',
-    jwk,
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['verify'],
-  );
-  const data = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-  const signature = base64UrlToUint8Array(sigB64);
-  const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, signature, data);
-  if (!valid) throw new Error('Invalid JWT signature');
-  return payload.sub;
+async function verifyJwt(token, projectId) {
+  if (!token || token.length > 4096) throw new Error('Invalid token length');
+  const parts = token.split('.'); if (parts.length !== 3) throw new Error('Malformed JWT');
+  const [hb, pb, sb] = parts;
+  const h = JSON.parse(new TextDecoder().decode(b64url(hb)));
+  const p = JSON.parse(new TextDecoder().decode(b64url(pb)));
+  if (h.alg !== 'RS256' || !h.kid) throw new Error('Bad alg');
+  if (h.typ && h.typ !== 'JWT') throw new Error('Bad typ');
+  const now = Math.floor(Date.now() / 1000);
+  if (p.aud !== projectId || p.iss !== 'https://securetoken.google.com/' + projectId) throw new Error('Bad aud/iss');
+  if (typeof p.sub !== 'string' || p.sub.length < 1 || p.sub.length > 128) throw new Error('Bad sub');
+  if (typeof p.exp !== 'number' || p.exp <= now) throw new Error('Expired');
+  if (typeof p.iat !== 'number' || p.iat > now + 300 || p.exp - p.iat > 3700) throw new Error('Bad iat/exp');
+  if (typeof p.auth_time === 'number' && p.auth_time > now + 300) throw new Error('Bad auth_time');
+  const jwk = (await getJwks()).find((k) => k.kid === h.kid); if (!jwk) throw new Error('Key missing');
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64url(sb), new TextEncoder().encode(hb + '.' + pb));
+  if (!ok) throw new Error('Bad sig');
+  return p.sub;
 }
-
-async function resolveCaller(request, url, env) {
-  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-  const authHeader = request.headers.get('Authorization') || '';
-  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const token = bearer || url.searchParams.get('token') || '';
-  if (env.FIREBASE_PROJECT_ID) {
-    const uid = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID);
-    return { uid, ip, authenticated: true };
-  }
+async function resolveCaller(req, url, env) {
+  const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
+  const ah = req.headers.get('Authorization') || '';
+  const token = (ah.startsWith('Bearer ') ? ah.slice(7).trim() : '') || url.searchParams.get('token') || '';
+  if (env.FIREBASE_PROJECT_ID) return { uid: await verifyJwt(token, env.FIREBASE_PROJECT_ID), ip, authenticated: true };
   return { uid: null, ip, authenticated: false };
 }
-
-function checkDualRateLimit(prefix, caller, limit) {
-  const ipLimit = checkRateLimit(`${prefix}:ip:${caller.ip}`, limit);
-  if (!ipLimit.allowed) return ipLimit;
-  if (caller.uid) return checkRateLimit(`${prefix}:uid:${caller.uid}`, limit);
-  return ipLimit;
+function dualLimit(prefix, c, limit) {
+  const ipR = checkRateLimit(prefix + ':ip:' + c.ip, limit);
+  if (!ipR.allowed) return ipR;
+  return c.uid ? checkRateLimit(prefix + ':uid:' + c.uid, limit) : ipR;
 }
-
-function normalizeModelName(raw) {
-  if (!raw || typeof raw !== 'string') return '';
-  return raw.replace(/^models\//, '').trim();
-}
-
-function frameByteLength(data) {
-  if (typeof data === 'string') return new TextEncoder().encode(data).length;
-  if (data instanceof ArrayBuffer) return data.byteLength;
-  if (ArrayBuffer.isView(data)) return data.byteLength;
-  return 0;
-}
-
+const normModel = (r) => (r && typeof r === 'string' ? r.replace(/^models\//, '').trim() : '');
+const frameLen = (d) => (typeof d === 'string' ? new TextEncoder().encode(d).length : (d instanceof ArrayBuffer || ArrayBuffer.isView(d) ? d.byteLength : 0));
 function enrichSetupPayload(parsed) {
   if (!parsed || !parsed.setup || typeof parsed.setup !== 'object') return parsed;
   const setup = parsed.setup;
-  const existingSys = setup.systemInstruction && Array.isArray(setup.systemInstruction.parts)
-    ? setup.systemInstruction.parts
-    : [];
-  setup.systemInstruction = {
-    parts: [...existingSys, { text: MASTER_VOICE_REALISM_PROMPT }],
-  };
-  if (!setup.realtimeInputConfig || typeof setup.realtimeInputConfig !== 'object') {
-    setup.realtimeInputConfig = {};
-  }
-  if (!setup.realtimeInputConfig.automaticActivityDetection) {
-    setup.realtimeInputConfig.automaticActivityDetection = { ...REMOTE_CONFIG.vad };
-  }
+  const existingSys = setup.systemInstruction && Array.isArray(setup.systemInstruction.parts) ? setup.systemInstruction.parts : [];
+  setup.systemInstruction = { parts: [...existingSys, { text: MASTER_VOICE_REALISM_PROMPT }] };
+  if (!setup.realtimeInputConfig || typeof setup.realtimeInputConfig !== 'object') setup.realtimeInputConfig = {};
+  if (!setup.realtimeInputConfig.automaticActivityDetection) setup.realtimeInputConfig.automaticActivityDetection = { ...REMOTE_CONFIG.vad };
   return parsed;
 }
-
 async function callGenerateWithFallback(env, transcript) {
   const models = ['gemini-3.5-flash-lite', 'gemma-4-31b'];
-  const payload = {
-    contents: [
-      {
-        parts: [
-          {
-            text:
-              'Summarize this short phone call snippet into ONE warm, factual sentence under 160 characters for friend memory recall. No quotes or prefixes.\n\n' +
-              transcript,
-          },
-        ],
-      },
-    ],
-  };
+  const payload = { contents: [{ parts: [{ text: 'Summarize this short phone call snippet into ONE warm, factual sentence under 160 characters for friend memory recall. No quotes or prefixes.\n\n' + transcript }] }] };
   for (const model of models) {
     try {
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        },
-      );
+      const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(env.GEMINI_API_KEY), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       if (resp.ok) {
         const json = await resp.json();
         const text = json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
@@ -292,241 +151,109 @@ async function callGenerateWithFallback(env, transcript) {
 }
 
 export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-
-    if (request.method === 'OPTIONS') return jsonResponse({}, 204);
-
-    if (url.pathname === '/health') {
-      return jsonResponse({
-        ok: true,
-        service: 'fame-live-proxy',
-        version: REMOTE_CONFIG.configVersion,
-        promptVersion: REMOTE_CONFIG.promptVersion,
-        authEnforced: Boolean(env.FIREBASE_PROJECT_ID),
-        hasApiKey: Boolean(env.GEMINI_API_KEY),
-        allowedLiveModels: Array.from(ALLOWED_LIVE_MODELS),
-      });
-    }
-
-    if (url.pathname === '/config' && request.method === 'GET') {
-      return jsonResponse(REMOTE_CONFIG, 200, {
-        'Cache-Control': 'public, max-age=300, stale-while-revalidate=60',
-      });
-    }
-
-    if (!env.GEMINI_API_KEY) {
-      return jsonResponse({ error: 'GEMINI_API_KEY secret is not configured' }, 500);
-    }
-
-    if (REMOTE_CONFIG.maintenanceMode) {
-      return jsonResponse(
-        { error: REMOTE_CONFIG.maintenanceMessage || 'Service temporarily under maintenance.' },
-        503,
-      );
-    }
-
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (req.method === 'OPTIONS') return jsonResponse({}, 204);
+    if (url.pathname === '/health') return jsonResponse({ ok: true, service: 'fame-live-proxy', version: REMOTE_CONFIG.configVersion, promptVersion: REMOTE_CONFIG.promptVersion, authEnforced: Boolean(env.FIREBASE_PROJECT_ID), hasApiKey: Boolean(env.GEMINI_API_KEY), allowedLiveModels: Array.from(ALLOWED_LIVE_MODELS) });
+    if (url.pathname === '/config' && req.method === 'GET') return jsonResponse(REMOTE_CONFIG, 200, { 'Cache-Control': 'public, max-age=300, stale-while-revalidate=60' });
+    if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY secret is not configured' }, 500);
+    if (REMOTE_CONFIG.maintenanceMode) return jsonResponse({ error: REMOTE_CONFIG.maintenanceMessage || 'Service temporarily under maintenance.' }, 503);
     let caller;
-    try {
-      caller = await resolveCaller(request, url, env);
-    } catch (err) {
-      logEvent('warn', 'auth_rejected', { path: url.pathname, reason: err.message });
-      return jsonResponse({ error: 'Unauthorized' }, 401);
-    }
-
+    try { caller = await resolveCaller(req, url, env); } catch (e) { logEvent('warn', 'auth_rejected', { path: url.pathname, reason: redactSecrets(e.message, env) }); return jsonResponse({ error: 'Unauthorized' }, 401); }
     if (url.pathname === '/live') {
-      const upgrade = request.headers.get('Upgrade');
-      if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
-        return jsonResponse({ error: 'Expected WebSocket upgrade' }, 426);
-      }
-
-      const rl = checkDualRateLimit('live', caller, LIVE_LIMIT_PER_MIN);
-      if (!rl.allowed) {
-        return jsonResponse(
-          { error: 'Rate limit exceeded for /live' },
-          429,
-          { 'Retry-After': String(rl.retryAfterSec) },
-        );
-      }
-
-      const requestedModel = normalizeModelName(
-        url.searchParams.get('model') || REMOTE_CONFIG.defaultModel,
-      );
-      if (!ALLOWED_LIVE_MODELS.has(requestedModel)) {
-        return jsonResponse({ error: `Model not allowed: ${requestedModel}` }, 400);
-      }
-
-      const upstreamUrl =
-        `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` +
-        `?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
-
-      let upstreamResp;
+      if ((req.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return jsonResponse({ error: 'Expected WebSocket upgrade' }, 426);
+      const rl = dualLimit('live', caller, LIVE_LIMIT_PER_MIN);
+      if (!rl.allowed) return jsonResponse({ error: 'Rate limit exceeded' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
+      const requestedModel = normModel(url.searchParams.get('model') || REMOTE_CONFIG.defaultModel);
+      if (!ALLOWED_LIVE_MODELS.has(requestedModel)) return jsonResponse({ error: 'Model not allowed' }, 400);
+      const upstreamUrl = UPSTREAM_LIVE_URL + '?key=' + encodeURIComponent(env.GEMINI_API_KEY);
+      let upResp;
       try {
-        upstreamResp = await fetch(upstreamUrl, { headers: { Upgrade: 'websocket' } });
-      } catch (err) {
-        logEvent('error', 'upstream_ws_fetch_failed', { message: err.message });
-        return jsonResponse({ error: 'Upstream WebSocket unreachable' }, 502);
+        upResp = await fetch(upstreamUrl, {
+          headers: {
+            Upgrade: 'websocket',
+          },
+        });
+      } catch (e) {
+        const safeErr = redactSecrets(e?.message || e, env);
+        logEvent('error', 'upstream_ws_fetch_failed', { model: requestedModel, message: safeErr });
+        return jsonResponse({ error: 'Upstream unreachable', detail: safeErr }, 502);
       }
-
-      const upstream = upstreamResp.webSocket;
-      if (!upstream) return jsonResponse({ error: 'Upstream WebSocket connection failed' }, 502);
-
-      const pair = new WebSocketPair();
-      const [client, server] = Object.values(pair);
+      const upstream = upResp.webSocket;
+      if (!upstream) {
+        let safeBody = '';
+        try { safeBody = redactSecrets(await upResp.text(), env, 400); } catch (_) {}
+        logEvent('error', 'upstream_ws_rejected', {
+          model: requestedModel,
+          status: upResp.status,
+          statusText: upResp.statusText || '',
+          body: safeBody,
+        });
+        return jsonResponse({
+          error: 'Upstream WS failed',
+          upstreamStatus: upResp.status,
+          detail: safeBody || upResp.statusText || 'Missing webSocket on upstream response',
+        }, 502);
+      }
+      const [client, server] = Object.values(new WebSocketPair());
       server.accept();
       upstream.accept();
-
-      let setupSeen = false;
-      let secWindowStart = Date.now();
-      let secFrameCount = 0;
-
-      server.addEventListener('message', (event) => {
+      let setupSeen = false, wStart = Date.now(), wCount = 0;
+      server.addEventListener('message', (ev) => {
         try {
-          const now = Date.now();
-          if (now - secWindowStart >= 1000) {
-            secWindowStart = now;
-            secFrameCount = 0;
-          }
-          if (++secFrameCount > WS_FRAMES_PER_SEC) {
-            server.send(JSON.stringify({ error: { code: 429, message: 'Frame rate limit exceeded' } }));
-            server.close(1008, 'Rate limited');
-            upstream.close(1000, 'Policy violation');
-            return;
-          }
-          if (frameByteLength(event.data) > MAX_WS_FRAME_BYTES) {
-            server.send(JSON.stringify({ error: { code: 413, message: 'WebSocket frame exceeds 256 KB cap' } }));
-            server.close(1009, 'Frame too large');
-            upstream.close(1000, 'Policy violation');
-            return;
-          }
-          if (!setupSeen && typeof event.data === 'string') {
-            const parsed = JSON.parse(event.data);
-            if (hasForbiddenKeys(parsed)) {
-              server.close(1008, 'Invalid payload');
-              upstream.close(1000, 'Policy violation');
-              return;
-            }
+          const now = Date.now(); if (now - wStart >= 1000) { wStart = now; wCount = 0; }
+          if (++wCount > WS_FRAMES_PER_SEC) { server.send(JSON.stringify({ error: { code: 429, message: 'Frame rate limit exceeded' } })); server.close(1008, 'Rate limited'); upstream.close(1000, 'Policy'); return; }
+          if (frameLen(ev.data) > MAX_WS_FRAME_BYTES) { server.send(JSON.stringify({ error: { code: 413, message: 'Frame too large' } })); server.close(1009, 'Too large'); upstream.close(1000, 'Policy'); return; }
+          if (!setupSeen && typeof ev.data === 'string') {
+            const parsed = JSON.parse(ev.data);
+            if (hasForbiddenKeys(parsed)) { server.close(1008, 'Invalid payload'); upstream.close(1000, 'Policy'); return; }
             if (parsed && parsed.setup) {
-              const payloadModel = normalizeModelName(parsed.setup.model);
-              if (!ALLOWED_LIVE_MODELS.has(payloadModel) || payloadModel !== requestedModel) {
-                server.send(
-                  JSON.stringify({
-                    error: { code: 400, message: `Disallowed or mismatched setup model: ${payloadModel}` },
-                  }),
-                );
-                server.close(1008, 'Disallowed model');
-                upstream.close(1000, 'Policy violation');
-                return;
-              }
+              const pm = normModel(parsed.setup.model);
+              if (!ALLOWED_LIVE_MODELS.has(pm) || pm !== requestedModel) { server.send(JSON.stringify({ error: { code: 400, message: 'Disallowed or mismatched model' } })); server.close(1008, 'Bad model'); upstream.close(1000, 'Policy'); return; }
               const enriched = enrichSetupPayload(parsed);
               setupSeen = true;
               if (upstream.readyState === 1) upstream.send(JSON.stringify(enriched));
               return;
             }
           }
-          if (upstream.readyState === 1) upstream.send(event.data);
-        } catch (err) {
-          logEvent('error', 'ws_client_forward_error', { message: err.message });
-        }
+          if (upstream.readyState === 1) upstream.send(ev.data);
+        } catch (e) { logEvent('error', 'ws_forward_error', { message: redactSecrets(e?.message || e, env) }); }
       });
-
-      upstream.addEventListener('message', (event) => {
-        try { if (server.readyState === 1) server.send(event.data); } catch (_) {}
-      });
-      server.addEventListener('close', (e) => {
-        try { upstream.close(e.code || 1000, e.reason || ''); } catch (_) {}
-      });
-      upstream.addEventListener('close', (e) => {
-        try { server.close(e.code || 1000, e.reason || ''); } catch (_) {}
-      });
-
-      logEvent('info', 'live_session_opened', {
-        model: requestedModel,
-        promptVersion: REMOTE_CONFIG.promptVersion,
-        authenticated: caller.authenticated,
-      });
-
+      upstream.addEventListener('message', (ev) => { try { if (server.readyState === 1) server.send(ev.data); } catch (_) {} });
+      upstream.addEventListener('error', (e) => { logEvent('error', 'upstream_ws_error', { model: requestedModel, message: redactSecrets(e?.message || 'ws error', env) }); try { server.close(1011, 'Upstream error'); } catch (_) {} });
+      server.addEventListener('error', (e) => { logEvent('error', 'client_ws_error', { model: requestedModel, message: redactSecrets(e?.message || 'ws error', env) }); try { upstream.close(1011, 'Client error'); } catch (_) {} });
+      server.addEventListener('close', (e) => { try { upstream.close(e.code || 1000, e.reason || ''); } catch (_) {} });
+      upstream.addEventListener('close', (e) => { try { server.close(e.code || 1000, redactSecrets(e.reason || '', env, 120)); } catch (_) {} });
+      logEvent('info', 'live_session_opened', { model: requestedModel, promptVersion: REMOTE_CONFIG.promptVersion, authenticated: caller.authenticated });
       return new Response(null, { status: 101, webSocket: client });
     }
-
-    if (url.pathname === '/summarize' && request.method === 'POST') {
-      const contentType = request.headers.get('Content-Type') || '';
-      if (!contentType.toLowerCase().includes('application/json')) {
-        return jsonResponse({ error: 'Content-Type must be application/json' }, 415);
-      }
-      const rl = checkDualRateLimit('sum', caller, GENERATE_LIMIT_PER_MIN);
-      if (!rl.allowed) {
-        return jsonResponse(
-          { error: 'Rate limit exceeded for /summarize' },
-          429,
-          { 'Retry-After': String(rl.retryAfterSec) },
-        );
-      }
-      const rawBody = await request.text();
-      if (new TextEncoder().encode(rawBody).length > 16 * 1024) {
-        return jsonResponse({ error: 'Transcript too large (max 16 KB)' }, 413);
-      }
-      let body;
-      try { body = JSON.parse(rawBody); } catch (_) { return jsonResponse({ error: 'Invalid JSON body' }, 400); }
-      if (hasForbiddenKeys(body) || typeof body.transcript !== 'string' || !body.transcript.trim()) {
-        return jsonResponse({ error: 'Invalid transcript field' }, 400);
-      }
+    if (url.pathname === '/summarize' && req.method === 'POST') {
+      if (!(req.headers.get('Content-Type') || '').toLowerCase().includes('application/json')) return jsonResponse({ error: 'Content-Type must be application/json' }, 415);
+      const rl = dualLimit('sum', caller, GENERATE_LIMIT_PER_MIN);
+      if (!rl.allowed) return jsonResponse({ error: 'Rate limit exceeded' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
+      const raw = await req.text(); if (new TextEncoder().encode(raw).length > 16 * 1024) return jsonResponse({ error: 'Transcript too large' }, 413);
+      let body; try { body = JSON.parse(raw); } catch (_) { return jsonResponse({ error: 'Invalid JSON' }, 400); }
+      if (hasForbiddenKeys(body) || typeof body.transcript !== 'string' || !body.transcript.trim()) return jsonResponse({ error: 'Invalid transcript' }, 400);
       const result = await callGenerateWithFallback(env, body.transcript.trim());
       if (!result) return jsonResponse({ error: 'Summary generation unavailable' }, 502);
       return jsonResponse(result, 200);
     }
-
-    if (url.pathname === '/generate' && request.method === 'POST') {
-      const contentType = request.headers.get('Content-Type') || '';
-      if (!contentType.toLowerCase().includes('application/json')) {
-        return jsonResponse({ error: 'Content-Type must be application/json' }, 415);
-      }
-      const rl = checkDualRateLimit('gen', caller, GENERATE_LIMIT_PER_MIN);
-      if (!rl.allowed) {
-        return jsonResponse(
-          { error: 'Rate limit exceeded for /generate' },
-          429,
-          { 'Retry-After': String(rl.retryAfterSec) },
-        );
-      }
-      const contentLength = Number(request.headers.get('Content-Length') || '0');
-      if (contentLength > MAX_GENERATE_BODY_BYTES) {
-        return jsonResponse({ error: 'Payload too large (max 64 KB)' }, 413);
-      }
-      const rawBody = await request.text();
-      if (new TextEncoder().encode(rawBody).length > MAX_GENERATE_BODY_BYTES) {
-        return jsonResponse({ error: 'Payload too large (max 64 KB)' }, 413);
-      }
-      let body;
-      try { body = JSON.parse(rawBody); } catch (_) { return jsonResponse({ error: 'Invalid JSON body' }, 400); }
+    if (url.pathname === '/generate' && req.method === 'POST') {
+      if (!(req.headers.get('Content-Type') || '').toLowerCase().includes('application/json')) return jsonResponse({ error: 'Content-Type must be application/json' }, 415);
+      const rl = dualLimit('gen', caller, GENERATE_LIMIT_PER_MIN);
+      if (!rl.allowed) return jsonResponse({ error: 'Rate limit exceeded' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
+      if (Number(req.headers.get('Content-Length') || '0') > MAX_GENERATE_BODY_BYTES) return jsonResponse({ error: 'Payload too large' }, 413);
+      const raw = await req.text(); if (new TextEncoder().encode(raw).length > MAX_GENERATE_BODY_BYTES) return jsonResponse({ error: 'Payload too large' }, 413);
+      let body; try { body = JSON.parse(raw); } catch (_) { return jsonResponse({ error: 'Invalid JSON' }, 400); }
       if (hasForbiddenKeys(body)) return jsonResponse({ error: 'Invalid payload keys' }, 400);
-      const model = normalizeModelName(body.model || 'gemini-3.5-flash-lite');
-      if (!ALLOWED_GENERATE_MODELS.has(model)) return jsonResponse({ error: `Model not allowed: ${model}` }, 400);
-
-      let upstreamResp;
+      const model = normModel(body.model || 'gemini-3.5-flash-lite');
+      if (!ALLOWED_GENERATE_MODELS.has(model)) return jsonResponse({ error: 'Model not allowed' }, 400);
+      let up;
       try {
-        upstreamResp = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body.payload || {}),
-          },
-        );
-      } catch (err) {
-        logEvent('error', 'upstream_generate_fetch_failed', { message: err.message });
-        return jsonResponse({ error: 'Upstream generation unreachable' }, 502);
-      }
-      const text = await upstreamResp.text();
-      return new Response(text, {
-        status: upstreamResp.status,
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
-          ...SECURITY_HEADERS,
-        },
-      });
+        up = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(env.GEMINI_API_KEY), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body.payload || {}) });
+      } catch (e) { logEvent('error', 'upstream_generate_fetch_failed', { message: redactSecrets(e?.message || e, env) }); return jsonResponse({ error: 'Upstream generation unreachable' }, 502); }
+      return new Response(await up.text(), { status: up.status, headers: { 'Content-Type': 'application/json; charset=utf-8', ...SECURITY_HEADERS } });
     }
-
     return jsonResponse({ error: 'Not found' }, 404);
   },
 };
