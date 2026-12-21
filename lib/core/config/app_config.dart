@@ -15,7 +15,9 @@ class AppConfig {
   static const String proxyLiveWsUrl =
       'wss://fame-live-proxy.waheed786dar.workers.dev/live';
   static const String proxyHealthUrl = '$proxyBaseUrl/health';
+  static const String proxyConfigUrl = '$proxyBaseUrl/config';
   static const String proxyGenerateUrl = '$proxyBaseUrl/generate';
+  static const String proxySummarizeUrl = '$proxyBaseUrl/summarize';
 
   // Audio PCM specs required by Gemini Live API
   static const int micSampleRateHz = 16000;
