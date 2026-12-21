@@ -1,0 +1,22 @@
+# Secrets & Signing (NEVER commit)
+keystore_backup/
+*.jks
+*.keystore
+*.b64
+android/key.properties
+android/app/google-services.json
+.env
+.env.*
+!.env.example
+
+# Flutter / Dart build artifacts
+.dart_tool/
+build/
+coverage/
+.packages
+.pub-cache/
+.flutter-plugins
+.flutter-plugins-dependencies
+*.iml
+.idea/
+.vscode/

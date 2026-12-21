@@ -1,0 +1,213 @@
+import 'package:flutter/material.dart';
+
+import '../../core/theme/fame_theme.dart';
+import '../../domain/engine/character_roster.dart';
+import '../../domain/models/character_profile.dart';
+import '../call/live_voice_call_screen.dart';
+import '../settings/settings_screen.dart';
+
+enum _GenderFilter { all, female, male }
+
+class CharacterGalleryScreen extends StatefulWidget {
+  const CharacterGalleryScreen({super.key});
+
+  @override
+  State<CharacterGalleryScreen> createState() => _CharacterGalleryScreenState();
+}
+
+class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
+  _GenderFilter _filter = _GenderFilter.all;
+
+  @override
+  Widget build(BuildContext context) {
+    final chars = CharacterRoster.defaults.where((c) {
+      return switch (_filter) {
+        _GenderFilter.all => true,
+        _GenderFilter.female => c.gender == VoiceGender.female,
+        _GenderFilter.male => c.gender == VoiceGender.male,
+      };
+    }).toList();
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Row(
+          children: [
+            Icon(Icons.graphic_eq_rounded, color: FameTheme.accentCyan, size: 22),
+            SizedBox(width: 8),
+            Text(
+              'Fame',
+              style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 1.2),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Settings & Proxy Health',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+              );
+            },
+            icon: const Icon(Icons.tune_rounded, color: FameTheme.accentGold),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: Row(
+              children: [
+                _chip(_GenderFilter.all, 'All (8)'),
+                const SizedBox(width: 8),
+                _chip(_GenderFilter.female, 'Female (4)'),
+                const SizedBox(width: 8),
+                _chip(_GenderFilter.male, 'Male (4)'),
+              ],
+            ),
+          ),
+          Expanded(
+            child: GridView.builder(
+              padding: const EdgeInsets.all(14),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 2,
+                childAspectRatio: 0.67,
+                crossAxisSpacing: 12,
+                mainAxisSpacing: 12,
+              ),
+              itemCount: chars.length,
+              itemBuilder: (_, index) => _CharacterCard(character: chars[index]),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chip(_GenderFilter value, String label) {
+    final selected = _filter == value;
+    return ChoiceChip(
+      selected: selected,
+      label: Text(label),
+      selectedColor: FameTheme.accentViolet.withValues(alpha: 0.28),
+      backgroundColor: FameTheme.surface,
+      labelStyle: TextStyle(
+        color: selected ? FameTheme.ink : FameTheme.muted,
+        fontSize: 12,
+        fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
+      ),
+      onSelected: (_) => setState(() => _filter = value),
+    );
+  }
+}
+
+class _CharacterCard extends StatelessWidget {
+  const _CharacterCard({required this.character});
+
+  final CharacterProfile character;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = Color(character.accentColorValue);
+    return GestureDetector(
+      onTap: () => LiveVoiceCallScreen.open(context, character),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Image.asset(
+              character.portraitAsset,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => Container(color: FameTheme.surfaceAlt),
+            ),
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Color(0x22000000),
+                    Color(0x00000000),
+                    Color(0xE60C0D14),
+                  ],
+                ),
+              ),
+            ),
+            Positioned(
+              top: 10,
+              left: 10,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: const Color(0xBB0C0D14),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: accent.withValues(alpha: 0.7)),
+                ),
+                child: Text(
+                  '${character.voiceName} · ${character.voiceStyle}',
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: 12,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${character.name}, ${character.age}',
+                    style: const TextStyle(
+                      color: FameTheme.ink,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  Text(
+                    character.languages.join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: FameTheme.muted, fontSize: 11),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Bond ${character.relationshipBond}/100',
+                          style: TextStyle(
+                            color: accent,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.all(7),
+                        decoration: BoxDecoration(
+                          color: FameTheme.success,
+                          shape: BoxShape.circle,
+                        ),
+                        child: const Icon(
+                          Icons.call_rounded,
+                          color: FameTheme.bg,
+                          size: 16,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
