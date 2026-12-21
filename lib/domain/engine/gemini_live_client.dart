@@ -225,6 +225,8 @@ class GeminiLiveProxyClient {
     String modelId = 'gemini-4-live',
     ThinkingLevel thinkingLevel = ThinkingLevel.high,
     String? lockedLanguage,
+    String? callerName,
+    String? callVibe,
     List<String> recentMemories = const [],
     String? firebaseIdToken,
     String? directByokApiKey,
@@ -264,6 +266,8 @@ class GeminiLiveProxyClient {
     final systemText = HumanPromptBuilder.buildForCharacter(
       character,
       lockedLanguage: lockedLanguage,
+      callerName: callerName,
+      callVibe: callVibe,
       recentMemories: recentMemories,
     );
     final languageCode = resolveLanguageCode(character, lockedLanguage);
