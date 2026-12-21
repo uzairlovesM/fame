@@ -6,16 +6,30 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Strict per-user ownership for call memory and character bonds
+    // Strict per-user ownership and basic field validation
     match /users/{userId} {
-      allow read, create, update, delete: if request.auth != null && request.auth.uid == userId;
+      allow read, delete: if request.auth != null && request.auth.uid == userId;
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.keys().size() <= 16;
 
       match /characters/{charId} {
-        allow read, create, update, delete: if request.auth != null && request.auth.uid == userId;
+        allow read, delete: if request.auth != null && request.auth.uid == userId;
+        allow create, update: if request.auth != null
+          && request.auth.uid == userId
+          && request.resource.data.bond_score is int
+          && request.resource.data.bond_score >= 0
+          && request.resource.data.bond_score <= 100;
       }
 
       match /calls/{callId} {
-        allow read, create, update, delete: if request.auth != null && request.auth.uid == userId;
+        allow read, delete: if request.auth != null && request.auth.uid == userId;
+        allow create, update: if request.auth != null
+          && request.auth.uid == userId
+          && request.resource.data.summary is string
+          && request.resource.data.summary.size() <= 500
+          && request.resource.data.duration_sec is int
+          && request.resource.data.duration_sec >= 0;
       }
     }
   }
