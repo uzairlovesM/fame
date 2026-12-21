@@ -18,7 +18,7 @@ import '../../domain/models/character_profile.dart';
 
 /// Real-time AI voice call UI wired to GeminiLiveProxyClient, AudioRecorder
 /// (16 kHz PCM capture), FlutterPcmSound (24 kHz PCM playback), FameDatabase
-/// (memories + bonds), AuthService JWT, and optional secure BYOK key.
+/// (memories, bonds, user onboarding profile), AuthService JWT, and BYOK key.
 class LiveVoiceCallScreen extends StatefulWidget {
   const LiveVoiceCallScreen({
     super.key,
@@ -250,16 +250,25 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           isByok ? null : await AuthService.instance.getIdToken();
 
       List<String> recentMemories = const <String>[];
+      UserProfilePrefs profile = const UserProfilePrefs();
       try {
         recentMemories =
             await FameDatabase.instance.recentMemoriesFor(widget.character.id);
+        profile = await FameDatabase.instance.getUserProfile();
       } on Object catch (_) {}
+
+      final effectiveLanguage = _lockedLanguage ??
+          (profile.preferredLanguage.trim().isNotEmpty
+              ? profile.preferredLanguage
+              : null);
 
       await _client.connect(
         character: widget.character,
         modelId: _activeModel,
         thinkingLevel: _thinking,
-        lockedLanguage: _lockedLanguage,
+        lockedLanguage: effectiveLanguage,
+        callerName: profile.displayName,
+        callVibe: profile.callVibe,
         recentMemories: recentMemories,
         firebaseIdToken: firebaseIdToken,
         directByokApiKey: byokKey,
