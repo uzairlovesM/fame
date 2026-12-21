@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_pcm_sound/flutter_pcm_sound.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:record/record.dart';
 
@@ -16,8 +17,8 @@ import '../../domain/engine/voice_state_machine.dart';
 import '../../domain/models/character_profile.dart';
 
 /// Real-time AI voice call UI wired to GeminiLiveProxyClient, AudioRecorder
-/// (16 kHz PCM capture), FameDatabase (memories + bonds), AuthService JWT,
-/// and optional secure BYOK key.
+/// (16 kHz PCM capture), FlutterPcmSound (24 kHz PCM playback), FameDatabase
+/// (memories + bonds), AuthService JWT, and optional secure BYOK key.
 class LiveVoiceCallScreen extends StatefulWidget {
   const LiveVoiceCallScreen({
     super.key,
@@ -54,6 +55,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   bool _showCaptions = true;
   bool _autoBargeIn = true;
   bool _usingByokDirect = false;
+  bool _pcmOutputReady = false;
   String _caption = 'Connecting through secure edge proxy...';
   String _lastTranscriptSnippet = '';
   int _elapsedSec = 0;
@@ -88,6 +90,39 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       setState(() => _filter.pushSample(raw, _state));
     });
     _startSession(resetResumption: true);
+  }
+
+  Future<void> _initPcmOutput() async {
+    if (_pcmOutputReady || _disposed) return;
+    try {
+      await FlutterPcmSound.setup(
+        sampleRate: AppConfig.outputSampleRateHz,
+        channelCount: 1,
+      );
+      _pcmOutputReady = true;
+    } on Object catch (_) {
+      _pcmOutputReady = false;
+    }
+  }
+
+  Future<void> _feedPcmOutput(Uint8List bytes) async {
+    if (!_pcmOutputReady || _disposed || bytes.length < 2) return;
+    try {
+      final evenLen = bytes.length & ~1;
+      final view = ByteData.sublistView(bytes, 0, evenLen);
+      await FlutterPcmSound.feed(PcmArrayInt16(bytes: view));
+    } on Object catch (_) {}
+  }
+
+  Future<void> _resetPcmOutput() async {
+    if (!_pcmOutputReady) return;
+    try {
+      await FlutterPcmSound.release();
+    } on Object catch (_) {}
+    _pcmOutputReady = false;
+    if (!_disposed) {
+      await _initPcmOutput();
+    }
   }
 
   Future<void> _stopMicCapture() async {
@@ -164,6 +199,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           _caption =
               'Connected · Speak naturally in ${widget.character.languages.join(", ")}';
         });
+        _initPcmOutput();
         _startMicCapture();
         return;
       }
@@ -174,8 +210,13 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       }
       if (event.audioPcm24k != null && event.audioPcm24k!.isNotEmpty) {
         _receivedPcmBytes += event.audioPcm24k!.length;
+        _feedPcmOutput(event.audioPcm24k!);
+        if (_state != VoiceCallState.speaking) {
+          setState(() => _state = VoiceCallState.speaking);
+        }
       }
       if (event.interrupted) {
+        _resetPcmOutput();
         setState(() {
           _state = VoiceCallState.listening;
           _caption = 'Listening...';
@@ -281,6 +322,10 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     _recorder.stop().catchError((Object _) => null).whenComplete(() {
       _recorder.dispose();
     });
+    if (_pcmOutputReady) {
+      _pcmOutputReady = false;
+      FlutterPcmSound.release().catchError((Object _) {});
+    }
     _client.dispose();
     super.dispose();
   }
