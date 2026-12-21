@@ -12,6 +12,14 @@ subprojects {
     val newSubprojectBuildDir: Directory = newBuildDir.dir(project.name)
     project.layout.buildDirectory.value(newSubprojectBuildDir)
 
+    // Workaround for AGP 9.3 Lint + JDK 17 crash (List.removeLast NoSuchMethodError)
+    // inside third-party plugins such as :google_sign_in_android.
+    tasks.configureEach {
+        if (name.contains("lintVital", ignoreCase = true)) {
+            enabled = false
+        }
+    }
+
     afterEvaluate {
         if (project.name != "app" && project.plugins.hasPlugin("com.android.library")) {
             val androidExt = project.extensions.findByName("android")
