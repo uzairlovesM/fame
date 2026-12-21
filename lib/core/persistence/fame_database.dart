@@ -39,17 +39,88 @@ class CallHistoryRecord {
   }
 }
 
-/// Local SQLite repository for Fame character bond scores (0-100)
-/// and call history summaries, with full user-triggered deletion support.
+class UserProfilePrefs {
+  const UserProfilePrefs({
+    this.displayName = '',
+    this.preferredLanguage = 'Roman Urdu',
+    this.callVibe = 'Friendly Chat',
+    this.voicePreference = 'All',
+    this.privacyAccepted = false,
+    this.onboardingCompleted = false,
+  });
+
+  final String displayName;
+  final String preferredLanguage;
+  final String callVibe;
+  final String voicePreference;
+  final bool privacyAccepted;
+  final bool onboardingCompleted;
+
+  UserProfilePrefs copyWith({
+    String? displayName,
+    String? preferredLanguage,
+    String? callVibe,
+    String? voicePreference,
+    bool? privacyAccepted,
+    bool? onboardingCompleted,
+  }) {
+    return UserProfilePrefs(
+      displayName: displayName ?? this.displayName,
+      preferredLanguage: preferredLanguage ?? this.preferredLanguage,
+      callVibe: callVibe ?? this.callVibe,
+      voicePreference: voicePreference ?? this.voicePreference,
+      privacyAccepted: privacyAccepted ?? this.privacyAccepted,
+      onboardingCompleted: onboardingCompleted ?? this.onboardingCompleted,
+    );
+  }
+
+  Map<String, Object> toMap() => <String, Object>{
+        'id': 1,
+        'display_name': displayName,
+        'preferred_language': preferredLanguage,
+        'call_vibe': callVibe,
+        'voice_preference': voicePreference,
+        'privacy_accepted': privacyAccepted ? 1 : 0,
+        'onboarding_completed': onboardingCompleted ? 1 : 0,
+      };
+
+  static UserProfilePrefs fromMap(Map<String, Object?> map) {
+    return UserProfilePrefs(
+      displayName: (map['display_name'] as String?) ?? '',
+      preferredLanguage: (map['preferred_language'] as String?) ?? 'Roman Urdu',
+      callVibe: (map['call_vibe'] as String?) ?? 'Friendly Chat',
+      voicePreference: (map['voice_preference'] as String?) ?? 'All',
+      privacyAccepted: ((map['privacy_accepted'] as int?) ?? 0) == 1,
+      onboardingCompleted: ((map['onboarding_completed'] as int?) ?? 0) == 1,
+    );
+  }
+}
+
+/// Local SQLite repository for Fame character bond scores (0-100),
+/// call history summaries, and post-auth user onboarding preferences.
 class FameDatabase {
   FameDatabase._();
 
   static final FameDatabase instance = FameDatabase._();
 
-  static const int _schemaVersion = 1;
+  static const int _schemaVersion = 2;
   static const String _dbName = 'fame_local.db';
 
   Database? _db;
+
+  Future<void> _createUserProfileTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS user_profile (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        display_name TEXT NOT NULL DEFAULT '',
+        preferred_language TEXT NOT NULL DEFAULT 'Roman Urdu',
+        call_vibe TEXT NOT NULL DEFAULT 'Friendly Chat',
+        voice_preference TEXT NOT NULL DEFAULT 'All',
+        privacy_accepted INTEGER NOT NULL DEFAULT 0,
+        onboarding_completed INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+  }
 
   Future<Database> get database async {
     final existing = _db;
@@ -80,10 +151,36 @@ class FameDatabase {
         await db.execute(
           'CREATE INDEX idx_call_history_char_time ON call_history (character_id, created_at_ms DESC)',
         );
+        await _createUserProfileTable(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await _createUserProfileTable(db);
+        }
       },
     );
     _db = opened;
     return opened;
+  }
+
+  Future<UserProfilePrefs> getUserProfile() async {
+    final db = await database;
+    final rows = await db.query(
+      'user_profile',
+      where: 'id = 1',
+      limit: 1,
+    );
+    if (rows.isEmpty) return const UserProfilePrefs();
+    return UserProfilePrefs.fromMap(rows.first);
+  }
+
+  Future<void> saveUserProfile(UserProfilePrefs prefs) async {
+    final db = await database;
+    await db.insert(
+      'user_profile',
+      prefs.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   Future<int> getBond(String characterId) async {
@@ -131,6 +228,15 @@ class FameDatabase {
   Future<int> insertCall(CallHistoryRecord record) async {
     final db = await database;
     return db.insert('call_history', record.toMap());
+  }
+
+  Future<int> deleteCall(int id) async {
+    final db = await database;
+    return db.delete(
+      'call_history',
+      where: 'id = ?',
+      whereArgs: <Object>[id],
+    );
   }
 
   Future<List<String>> recentMemoriesFor(
