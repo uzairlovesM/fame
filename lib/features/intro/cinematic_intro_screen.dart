@@ -23,6 +23,7 @@ class _CinematicIntroScreenState extends State<CinematicIntroScreen>
   late final Animation<double> _scale;
   late final Animation<double> _fade;
   late final Animation<double> _titleFade;
+  bool _started = false;
   bool _completed = false;
 
   @override
@@ -57,7 +58,18 @@ class _CinematicIntroScreenState extends State<CinematicIntroScreen>
         _finish();
       }
     });
-    _controller.forward();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _finish());
+    } else {
+      _controller.forward();
+    }
   }
 
   void _finish() {
@@ -75,11 +87,6 @@ class _CinematicIntroScreenState extends State<CinematicIntroScreen>
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    if (reduceMotion) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _finish());
-    }
-
     return GestureDetector(
       onTap: _finish,
       child: Scaffold(
@@ -89,11 +96,8 @@ class _CinematicIntroScreenState extends State<CinematicIntroScreen>
             animation: _controller,
             builder: (_, child) => Opacity(
               opacity: _fade.value,
-              child: Transform(
-                alignment: Alignment.center,
-                transform: Matrix4.identity()
-                  ..setEntry(3, 2, 0.001)
-                  ..scale(_scale.value),
+              child: Transform.scale(
+                scale: _scale.value,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
