@@ -79,7 +79,7 @@ class GeminiLiveProxyClient {
           ],
         },
         'contextWindowCompression': {
-          'slidingWindow': {},
+          'slidingWindow': <String, dynamic>{},
         },
       },
     };
