@@ -3,16 +3,19 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:record/record.dart';
 
+import '../../core/config/app_config.dart';
+import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
 import '../../domain/engine/gemini_live_client.dart';
 import '../../domain/engine/model_router.dart';
 import '../../domain/engine/voice_state_machine.dart';
 import '../../domain/models/character_profile.dart';
 
-/// Real-time AI voice call UI with full-bleed blurred anime portrait,
-/// 28-bar reactive waveform, thinking depth selector, live language switch,
-/// auto/manual barge-in toggle, captions toggle, and automatic failover.
+/// Real-time AI voice call UI wired to GeminiLiveProxyClient, AudioRecorder
+/// (16 kHz PCM capture), FameDatabase (memories + bonds), and secure BYOK key.
 class LiveVoiceCallScreen extends StatefulWidget {
   const LiveVoiceCallScreen({
     super.key,
@@ -34,7 +37,11 @@ class LiveVoiceCallScreen extends StatefulWidget {
 }
 
 class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
+  static const String _byokStorageKey = 'optional_byok_gemini_key';
+
   final GeminiLiveProxyClient _client = GeminiLiveProxyClient();
+  final AudioRecorder _recorder = AudioRecorder();
+  final FlutterSecureStorage _storage = const FlutterSecureStorage();
   final VoiceWaveformFilter _filter = VoiceWaveformFilter();
 
   VoiceCallState _state = VoiceCallState.connecting;
@@ -45,17 +52,28 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   bool _showCaptions = true;
   bool _autoBargeIn = true;
   String _caption = 'Connecting through secure edge proxy...';
+  String _lastTranscriptSnippet = '';
   int _elapsedSec = 0;
+  int _receivedPcmBytes = 0;
+  bool _savedCallRecord = false;
+
   Timer? _clock;
   Timer? _waveTimer;
   double _phase = 0;
   StreamSubscription<LiveServerEvent>? _sub;
+  StreamSubscription<Uint8List>? _micSub;
 
   @override
   void initState() {
     super.initState();
     _clock = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() => _elapsedSec++);
+      if (!mounted) return;
+      final active = _state == VoiceCallState.listening ||
+          _state == VoiceCallState.thinking ||
+          _state == VoiceCallState.speaking;
+      if (active) {
+        setState(() => _elapsedSec++);
+      }
     });
     _waveTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
       if (!mounted) return;
@@ -68,20 +86,89 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     _startSession();
   }
 
+  Future<void> _stopMicCapture() async {
+    await _micSub?.cancel();
+    _micSub = null;
+    try {
+      if (await _recorder.isRecording()) {
+        await _recorder.stop();
+      }
+    } on Object catch (_) {}
+  }
+
+  Future<void> _startMicCapture() async {
+    await _stopMicCapture();
+    try {
+      final granted = await _recorder.hasPermission();
+      if (!granted) {
+        if (!mounted) return;
+        setState(() {
+          _caption = 'Microphone permission denied. Grant mic access in app settings.';
+        });
+        return;
+      }
+      final stream = await _recorder.startStream(
+        const RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          sampleRate: AppConfig.micSampleRateHz,
+          numChannels: 1,
+        ),
+      );
+      _micSub = stream.listen(
+        (chunk) {
+          if (_muted || !_client.isReadyForAudio) return;
+          _client.sendPcm16kAudio(chunk);
+        },
+        onError: (Object error) {
+          if (!mounted) return;
+          setState(() {
+            _caption = 'Microphone stream error: $error';
+          });
+        },
+      );
+    } on Object catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _caption = 'Could not start microphone ($e).';
+      });
+    }
+  }
+
   Future<void> _startSession() async {
+    await _stopMicCapture();
+    if (!mounted) return;
     setState(() {
       _state = VoiceCallState.connecting;
       _caption = 'Dialing ${widget.character.name} (${widget.character.voiceName})...';
     });
+
     await _sub?.cancel();
     _sub = _client.events.listen((event) {
       if (!mounted) return;
       if (event.errorMessage != null) {
+        _stopMicCapture();
         setState(() {
           _state = VoiceCallState.error;
           _caption = event.errorMessage!;
         });
         return;
+      }
+      if (event.setupComplete) {
+        setState(() {
+          _state = VoiceCallState.listening;
+          _caption =
+              'Connected · Speak naturally in ${widget.character.languages.join(", ")}';
+        });
+        _startMicCapture();
+        return;
+      }
+      if (event.goAwayTimeLeft != null) {
+        setState(() {
+          _caption = 'Session renewing soon (${event.goAwayTimeLeft} left)...';
+        });
+      }
+      if (event.audioPcm24k != null && event.audioPcm24k!.isNotEmpty) {
+        _receivedPcmBytes += event.audioPcm24k!.length;
       }
       if (event.interrupted) {
         setState(() {
@@ -90,7 +177,12 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
         });
         return;
       }
+      if (event.inputTranscription != null &&
+          event.inputTranscription!.trim().isNotEmpty) {
+        _lastTranscriptSnippet = event.inputTranscription!.trim();
+      }
       if (event.transcriptText != null && event.transcriptText!.isNotEmpty) {
+        _lastTranscriptSnippet = event.transcriptText!.trim();
         setState(() {
           _state = VoiceCallState.speaking;
           _caption = event.transcriptText!;
@@ -102,24 +194,60 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     });
 
     try {
+      String? byokKey;
+      try {
+        byokKey = await _storage.read(key: _byokStorageKey);
+      } on Object catch (_) {}
+
+      List<String> recentMemories = const <String>[];
+      try {
+        recentMemories =
+            await FameDatabase.instance.recentMemoriesFor(widget.character.id);
+      } on Object catch (_) {}
+
       await _client.connect(
         character: widget.character,
         modelId: _activeModel,
         thinkingLevel: _thinking,
         lockedLanguage: _lockedLanguage,
+        recentMemories: recentMemories,
+        directByokApiKey: byokKey,
       );
       if (!mounted) return;
       setState(() {
-        _state = VoiceCallState.listening;
-        _caption = 'Connected · Speak naturally in ${widget.character.languages.join(", ")}';
+        _caption = 'Waiting for Live session setup confirmation...';
       });
     } on Object catch (e) {
       if (!mounted) return;
       setState(() {
         _state = VoiceCallState.error;
-        _caption = 'Could not reach proxy ($e). Check GEMINI_API_KEY secret in Cloudflare.';
+        _caption =
+            'Could not connect ($e). Check internet connection or proxy availability.';
       });
     }
+  }
+
+  Future<void> _persistCallSummaryIfNeeded() async {
+    if (_savedCallRecord || _elapsedSec < 5) return;
+    _savedCallRecord = true;
+    final summary = _lastTranscriptSnippet.isNotEmpty
+        ? _lastTranscriptSnippet.length > 180
+            ? _lastTranscriptSnippet.substring(0, 180)
+            : _lastTranscriptSnippet
+        : 'Voice call with ${widget.character.name} (${_formatTime(_elapsedSec)})';
+    final bondDelta = (_elapsedSec ~/ 60 + 1).clamp(1, 5);
+    try {
+      await FameDatabase.instance.insertCall(
+        CallHistoryRecord(
+          characterId: widget.character.id,
+          modelId: _activeModel,
+          summary: summary,
+          durationSec: _elapsedSec,
+          createdAtMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+      await FameDatabase.instance.updateBond(widget.character.id, bondDelta);
+    } on Object catch (_) {}
   }
 
   void _failoverModel() {
@@ -134,6 +262,8 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     _clock?.cancel();
     _waveTimer?.cancel();
     _sub?.cancel();
+    _stopMicCapture();
+    _recorder.dispose();
     _client.dispose();
     super.dispose();
   }
@@ -150,7 +280,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     final statusLabel = switch (_state) {
       VoiceCallState.connecting => 'Connecting...',
       VoiceCallState.listening => _muted ? 'Muted' : 'Listening',
-      VoiceCallState.thinking => 'Thinking (HIGH)...',
+      VoiceCallState.thinking => 'Thinking (${_thinking.apiValue})...',
       VoiceCallState.speaking => 'Speaking',
       VoiceCallState.cooldown429 => 'Rate limit cooldown',
       VoiceCallState.error => 'Connection issue',
@@ -227,6 +357,13 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                     '$statusLabel · ${widget.character.voiceName} (${widget.character.voiceStyle})',
                     style: TextStyle(color: accent, fontSize: 13),
                   ),
+                  if (_receivedPcmBytes > 0) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Audio stream: ${(_receivedPcmBytes / 1024).toStringAsFixed(1)} KB PCM received',
+                      style: const TextStyle(color: FameTheme.muted, fontSize: 10),
+                    ),
+                  ],
                   const SizedBox(height: 18),
                   SizedBox(
                     height: 42,
@@ -306,9 +443,12 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                         icon: Icons.call_end_rounded,
                         color: FameTheme.danger,
                         size: 64,
-                        onTap: () {
+                        onTap: () async {
                           HapticFeedback.mediumImpact();
-                          Navigator.of(context).pop();
+                          await _persistCallSummaryIfNeeded();
+                          if (context.mounted) {
+                            Navigator.of(context).pop();
+                          }
                         },
                       ),
                       _circleBtn(
