@@ -101,7 +101,7 @@ void main() {
     expect(event?.audioPcm24k?.length, 4);
   });
 
-  test('GeminiLiveProxyClient resolves languageCode and builds proxy/BYOK URIs', () {
+  test('GeminiLiveProxyClient enforces explicit port 443, keeps JWT out of URL, and sanitizes errors', () {
     final aiman = CharacterRoster.byId('aiman');
     expect(GeminiLiveProxyClient.resolveLanguageCode(aiman, null), 'ur-PK');
     expect(GeminiLiveProxyClient.resolveLanguageCode(aiman, 'English'), 'en-US');
@@ -112,15 +112,23 @@ void main() {
       firebaseIdToken: 'jwt-abc',
     );
     expect(proxyUri.host, 'fame-live-proxy.waheed786dar.workers.dev');
+    expect(proxyUri.port, 443);
     expect(proxyUri.queryParameters['model'], 'gemini-4-live');
-    expect(proxyUri.queryParameters['token'], 'jwt-abc');
+    expect(proxyUri.queryParameters.containsKey('token'), isFalse);
 
     final byokUri = GeminiLiveProxyClient.buildWebSocketUri(
       modelId: 'gemini-4-live',
       directByokApiKey: 'AIzaTestKey123',
     );
     expect(byokUri.host, 'generativelanguage.googleapis.com');
+    expect(byokUri.port, 443);
     expect(byokUri.queryParameters['key'], 'AIzaTestKey123');
+
+    final sanitized = GeminiLiveProxyClient.sanitizeErrorMessage(
+      'WebSocketException: wss://example.com/live?token=eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123',
+    );
+    expect(sanitized.contains('eyJhbGci'), isFalse);
+    expect(sanitized.contains('[REDACTED'), isTrue);
   });
 
   test('AuthService enforces password strength and anti-enumeration error mapping', () {
