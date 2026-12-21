@@ -162,14 +162,14 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
         onError: (Object error) {
           if (!mounted) return;
           setState(() {
-            _caption = 'Microphone stream error: $error';
+            _caption = 'Microphone error: ${GeminiLiveProxyClient.sanitizeErrorMessage(error)}';
           });
         },
       );
     } on Object catch (e) {
       if (!mounted) return;
       setState(() {
-        _caption = 'Could not start microphone ($e).';
+        _caption = 'Could not start microphone (${GeminiLiveProxyClient.sanitizeErrorMessage(e)}).';
       });
     }
   }
@@ -189,7 +189,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
         _stopMicCapture();
         setState(() {
           _state = VoiceCallState.error;
-          _caption = event.errorMessage!;
+          _caption = GeminiLiveProxyClient.sanitizeErrorMessage(event.errorMessage!);
         });
         return;
       }
@@ -275,7 +275,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       setState(() {
         _state = VoiceCallState.error;
         _caption =
-            'Could not connect ($e). Check internet connection or proxy availability.';
+            'Could not connect (${GeminiLiveProxyClient.sanitizeErrorMessage(e)}).';
       });
     }
   }
@@ -446,17 +446,31 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                   ),
                   if (_showCaptions) ...[
                     const SizedBox(height: 16),
-                    Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0x99151724),
-                        borderRadius: BorderRadius.circular(16),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 136),
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: const Color(0x99151724),
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: SingleChildScrollView(
+                          child: Text(
+                            _caption,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: FameTheme.ink, fontSize: 13),
+                          ),
+                        ),
                       ),
-                      child: Text(
-                        _caption,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(color: FameTheme.ink, fontSize: 13),
-                      ),
+                    ),
+                  ],
+                  if (_state == VoiceCallState.error) ...[
+                    const SizedBox(height: 10),
+                    FilledButton.icon(
+                      onPressed: () => _startSession(resetResumption: true),
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      label: const Text('Retry Call'),
                     ),
                   ],
                   const Spacer(),
