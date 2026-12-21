@@ -3,6 +3,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
 import '../../core/config/app_config.dart';
+import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -13,9 +14,19 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
+  static const String _byokStorageKey = 'optional_byok_gemini_key';
+
   final _storage = const FlutterSecureStorage();
   final _keyCtrl = TextEditingController();
   String _healthStatus = 'Tap to verify Cloudflare Worker proxy.';
+  bool _hasSavedByok = false;
+  bool _obscureKey = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadByokStatus();
+  }
 
   @override
   void dispose() {
@@ -23,10 +34,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
+  Future<void> _loadByokStatus() async {
+    try {
+      final saved = await _storage.read(key: _byokStorageKey);
+      if (!mounted) return;
+      setState(() => _hasSavedByok = saved != null && saved.trim().isNotEmpty);
+    } on Object catch (_) {}
+  }
+
   Future<void> _checkProxyHealth() async {
     setState(() => _healthStatus = 'Checking ${AppConfig.proxyHealthUrl}...');
     try {
-      final res = await http.get(Uri.parse(AppConfig.proxyHealthUrl));
+      final res = await http
+          .get(Uri.parse(AppConfig.proxyHealthUrl))
+          .timeout(const Duration(seconds: 10));
       if (!mounted) return;
       setState(() => _healthStatus = 'HTTP ${res.statusCode}: ${res.body}');
     } on Object catch (e) {
@@ -37,12 +58,57 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _saveOptionalByok() async {
     final val = _keyCtrl.text.trim();
-    if (val.isEmpty) return;
-    await _storage.write(key: 'optional_byok_gemini_key', value: val);
+    if (!val.startsWith('AIza') || val.length < 30) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please enter a valid Gemini API key starting with AIza.'),
+        ),
+      );
+      return;
+    }
+    await _storage.write(key: _byokStorageKey, value: val);
     if (!mounted) return;
     _keyCtrl.clear();
+    setState(() => _hasSavedByok = true);
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('Personal key saved securely on device.')),
+    );
+  }
+
+  Future<void> _removeOptionalByok() async {
+    await _storage.delete(key: _byokStorageKey);
+    if (!mounted) return;
+    setState(() => _hasSavedByok = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Personal API key removed. Using proxy mode.')),
+    );
+  }
+
+  Future<void> _confirmClearHistory() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Clear Call History & Bonds?'),
+        content: const Text(
+          'This permanently deletes all local call summaries and resets character bond scores on this device.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Clear All'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await FameDatabase.instance.clearAllHistory();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Local call history and bonds cleared.')),
     );
   }
 
@@ -85,9 +151,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'Optional Personal API Key (Encrypted)',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                  Text(
+                    _hasSavedByok
+                        ? 'Personal API Key (Active · Encrypted)'
+                        : 'Optional Personal API Key (Encrypted)',
+                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                   ),
                   const SizedBox(height: 6),
                   const Text(
@@ -97,19 +165,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const SizedBox(height: 10),
                   TextField(
                     controller: _keyCtrl,
-                    obscureText: true,
-                    decoration: const InputDecoration(
+                    obscureText: _obscureKey,
+                    decoration: InputDecoration(
                       hintText: 'AIza... (optional)',
-                      border: OutlineInputBorder(),
+                      border: const OutlineInputBorder(),
+                      suffixIcon: IconButton(
+                        onPressed: () => setState(() => _obscureKey = !_obscureKey),
+                        icon: Icon(
+                          _obscureKey ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                        ),
+                      ),
                     ),
                   ),
                   const SizedBox(height: 10),
-                  OutlinedButton(
-                    onPressed: _saveOptionalByok,
-                    child: const Text('Save to Secure Storage'),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton(
+                        onPressed: _saveOptionalByok,
+                        child: const Text('Save to Secure Storage'),
+                      ),
+                      if (_hasSavedByok)
+                        TextButton(
+                          onPressed: _removeOptionalByok,
+                          child: const Text(
+                            'Remove Saved Key',
+                            style: TextStyle(color: FameTheme.danger),
+                          ),
+                        ),
+                    ],
                   ),
                 ],
               ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.delete_outline_rounded, color: FameTheme.danger),
+              title: const Text('Clear Call History & Bonds'),
+              subtitle: const Text('Deletes local SQLite summaries and bond scores'),
+              onTap: _confirmClearHistory,
             ),
           ),
           const SizedBox(height: 12),
