@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
+import '../../core/auth/auth_service.dart';
 import '../../core/config/app_config.dart';
 import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
@@ -112,13 +113,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  Future<void> _signOut() async {
+    await AuthService.instance.signOut();
+    if (!mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final user = AuthService.instance.currentUser;
+    final accountLabel = user == null
+        ? 'Not signed in (local mode)'
+        : (user.isAnonymous ? 'Guest session' : (user.email ?? 'Signed in'));
+
     return Scaffold(
       appBar: AppBar(title: const Text('Settings & Privacy')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (AuthService.instance.isAvailable) ...[
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.account_circle_outlined, color: FameTheme.accentCyan),
+                title: const Text('Account'),
+                subtitle: Text(accountLabel),
+                trailing: user != null
+                    ? TextButton(
+                        onPressed: _signOut,
+                        child: const Text(
+                          'Sign Out',
+                          style: TextStyle(color: FameTheme.danger),
+                        ),
+                      )
+                    : null,
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
