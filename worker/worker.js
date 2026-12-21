@@ -1,14 +1,15 @@
 /**
- * Fame Live Proxy — Cloudflare Worker v2.1.0
+ * Fame Live Proxy — Cloudflare Worker v2.2.0 (Security Hardened)
  *
- * Security & Reliability:
- * - Keeps GEMINI_API_KEY strictly server-side in Cloudflare Secrets.
- * - Optional RS256 Firebase ID token verification (enforced when env.FIREBASE_PROJECT_ID is set).
- * - Per-user (or per-IP fallback) rolling 60s rate limits (10 /live, 30 /generate) with stale eviction.
- * - Strict server-side model allowlist enforced on BOTH query string AND WebSocket setup.model.
- * - 64 KB payload limit on /generate and 256 KB per-frame cap on /live WebSocket messages.
- * - Try/catch around upstream WebSocket handshake + readyState checks.
- * - Safe structured JSON logging (never logs API keys, tokens, or audio payloads).
+ * Defenses:
+ * - GEMINI_API_KEY & FIREBASE_PROJECT_ID kept strictly server-side in Cloudflare Secrets.
+ * - Strict RS256 Firebase ID token verification (alg=RS256, typ=JWT when set, aud/iss/sub/exp/iat/auth_time).
+ * - Dual rate limits (per-UID AND per-IP rolling 60s buckets) with stale key eviction.
+ * - Per-socket WebSocket frame rate cap (120 frames/sec) & 256 KB frame size cap.
+ * - Strict model allowlist + query-vs-setup model match enforcement.
+ * - JSON Content-Type check (415) + recursive prototype-pollution key rejection.
+ * - Strict security headers (HSTS, nosniff, DENY, no-referrer, no-store, CSP none).
+ * - Safe structured logging (never logs API keys, tokens, emails, or audio payloads).
  */
 
 const ALLOWED_LIVE_MODELS = new Set([
@@ -28,11 +29,25 @@ const ALLOWED_GENERATE_MODELS = new Set([
   'gemini-decision-2',
 ]);
 
+const SECURITY_HEADERS = {
+  'Strict-Transport-Security': 'max-age=63072000; includeSubDomains; preload',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+  'Content-Security-Policy': "default-src 'none'",
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+};
+
 const LIVE_LIMIT_PER_MIN = 10;
 const GENERATE_LIMIT_PER_MIN = 30;
+const WS_FRAMES_PER_SEC = 120;
 const MAX_GENERATE_BODY_BYTES = 64 * 1024;
 const MAX_WS_FRAME_BYTES = 256 * 1024;
 const MAX_RATE_BUCKET_KEYS = 5000;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const GOOGLE_CERTS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 
@@ -45,34 +60,22 @@ function jsonResponse(body, status = 200, extraHeaders = {}) {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      ...SECURITY_HEADERS,
       ...extraHeaders,
     },
   });
 }
 
 function logEvent(level, event, meta = {}) {
-  console.log(
-    JSON.stringify({
-      ts: new Date().toISOString(),
-      level,
-      event,
-      ...meta,
-    }),
-  );
+  console.log(JSON.stringify({ ts: new Date().toISOString(), level, event, ...meta }));
 }
 
 function pruneRateBuckets(now, windowMs) {
   if (rateBuckets.size < MAX_RATE_BUCKET_KEYS) return;
   for (const [k, timestamps] of rateBuckets.entries()) {
     const fresh = timestamps.filter((ts) => now - ts < windowMs);
-    if (fresh.length === 0) {
-      rateBuckets.delete(k);
-    } else {
-      rateBuckets.set(k, fresh);
-    }
+    if (fresh.length === 0) rateBuckets.delete(k);
+    else rateBuckets.set(k, fresh);
   }
 }
 
@@ -82,14 +85,26 @@ function checkRateLimit(key, limit, windowMs = 60_000) {
   const bucket = rateBuckets.get(key) || [];
   const fresh = bucket.filter((ts) => now - ts < windowMs);
   if (fresh.length >= limit) {
-    const oldest = fresh[0];
-    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    const retryAfterSec = Math.max(1, Math.ceil((fresh[0] + windowMs - now) / 1000));
     rateBuckets.set(key, fresh);
     return { allowed: false, retryAfterSec };
   }
   fresh.push(now);
   rateBuckets.set(key, fresh);
   return { allowed: true, retryAfterSec: 0 };
+}
+
+function hasForbiddenKeys(value, depth = 0) {
+  if (depth > 16) return true;
+  if (value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => hasForbiddenKeys(item, depth + 1));
+  }
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_KEYS.has(key)) return true;
+    if (hasForbiddenKeys(value[key], depth + 1)) return true;
+  }
+  return false;
 }
 
 function base64UrlToUint8Array(str) {
@@ -112,7 +127,7 @@ async function getGoogleJwks() {
 }
 
 async function verifyFirebaseIdToken(token, projectId) {
-  if (!token) throw new Error('Missing Firebase ID token');
+  if (!token || token.length > 4096) throw new Error('Missing or oversized token');
   const parts = token.split('.');
   if (parts.length !== 3) throw new Error('Malformed JWT');
   const [headerB64, payloadB64, sigB64] = parts;
@@ -122,15 +137,33 @@ async function verifyFirebaseIdToken(token, projectId) {
   if (header.alg !== 'RS256' || !header.kid) {
     throw new Error('Unsupported JWT algorithm');
   }
+  if (header.typ && header.typ !== 'JWT') {
+    throw new Error('Invalid JWT typ');
+  }
+
   const nowSec = Math.floor(Date.now() / 1000);
   if (payload.aud !== projectId) throw new Error('Invalid token audience');
   if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
     throw new Error('Invalid token issuer');
   }
-  if (!payload.sub || typeof payload.sub !== 'string') throw new Error('Missing subject');
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) throw new Error('Token expired');
+  if (
+    typeof payload.sub !== 'string' ||
+    payload.sub.length < 1 ||
+    payload.sub.length > 128
+  ) {
+    throw new Error('Invalid subject');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Token expired');
+  }
   if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
     throw new Error('Invalid issued-at');
+  }
+  if (payload.exp - payload.iat > 3700) {
+    throw new Error('Token lifetime exceeds limit');
+  }
+  if (typeof payload.auth_time === 'number' && payload.auth_time > nowSec + 300) {
+    throw new Error('Invalid auth_time');
   }
 
   const jwks = await getGoogleJwks();
@@ -151,7 +184,7 @@ async function verifyFirebaseIdToken(token, projectId) {
   return payload.sub;
 }
 
-async function resolveCallerId(request, url, env) {
+async function resolveCaller(request, url, env) {
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   const authHeader = request.headers.get('Authorization') || '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -159,9 +192,18 @@ async function resolveCallerId(request, url, env) {
 
   if (env.FIREBASE_PROJECT_ID) {
     const uid = await verifyFirebaseIdToken(token, env.FIREBASE_PROJECT_ID);
-    return { id: `uid:${uid}`, authenticated: true };
+    return { uid, ip, authenticated: true };
   }
-  return { id: `ip:${ip}`, authenticated: false };
+  return { uid: null, ip, authenticated: false };
+}
+
+function checkDualRateLimit(prefix, caller, limit) {
+  const ipLimit = checkRateLimit(`${prefix}:ip:${caller.ip}`, limit);
+  if (!ipLimit.allowed) return ipLimit;
+  if (caller.uid) {
+    return checkRateLimit(`${prefix}:uid:${caller.uid}`, limit);
+  }
+  return ipLimit;
 }
 
 function normalizeModelName(raw) {
@@ -188,7 +230,7 @@ export default {
       return jsonResponse({
         ok: true,
         service: 'fame-live-proxy',
-        version: '2.1.0',
+        version: '2.2.0',
         authEnforced: Boolean(env.FIREBASE_PROJECT_ID),
         hasApiKey: Boolean(env.GEMINI_API_KEY),
         allowedLiveModels: Array.from(ALLOWED_LIVE_MODELS),
@@ -201,10 +243,10 @@ export default {
 
     let caller;
     try {
-      caller = await resolveCallerId(request, url, env);
+      caller = await resolveCaller(request, url, env);
     } catch (err) {
       logEvent('warn', 'auth_rejected', { path: url.pathname, reason: err.message });
-      return jsonResponse({ error: `Unauthorized: ${err.message}` }, 401);
+      return jsonResponse({ error: 'Unauthorized' }, 401);
     }
 
     if (url.pathname === '/live') {
@@ -213,9 +255,9 @@ export default {
         return jsonResponse({ error: 'Expected WebSocket upgrade' }, 426);
       }
 
-      const rl = checkRateLimit(`live:${caller.id}`, LIVE_LIMIT_PER_MIN);
+      const rl = checkDualRateLimit('live', caller, LIVE_LIMIT_PER_MIN);
       if (!rl.allowed) {
-        logEvent('warn', 'rate_limited', { path: '/live', caller: caller.id });
+        logEvent('warn', 'rate_limited', { path: '/live', authenticated: caller.authenticated });
         return jsonResponse(
           { error: 'Rate limit exceeded for /live' },
           429,
@@ -234,9 +276,7 @@ export default {
 
       let upstreamResp;
       try {
-        upstreamResp = await fetch(upstreamUrl, {
-          headers: { Upgrade: 'websocket' },
-        });
+        upstreamResp = await fetch(upstreamUrl, { headers: { Upgrade: 'websocket' } });
       } catch (err) {
         logEvent('error', 'upstream_ws_fetch_failed', { message: err.message });
         return jsonResponse({ error: 'Upstream WebSocket unreachable' }, 502);
@@ -249,35 +289,46 @@ export default {
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-
       server.accept();
       upstream.accept();
 
       let setupSeen = false;
+      let secWindowStart = Date.now();
+      let secFrameCount = 0;
 
       server.addEventListener('message', (event) => {
         try {
+          const now = Date.now();
+          if (now - secWindowStart >= 1000) {
+            secWindowStart = now;
+            secFrameCount = 0;
+          }
+          secFrameCount++;
+          if (secFrameCount > WS_FRAMES_PER_SEC) {
+            server.send(JSON.stringify({ error: { code: 429, message: 'Frame rate limit exceeded' } }));
+            server.close(1008, 'Rate limited');
+            upstream.close(1000, 'Policy violation');
+            return;
+          }
           if (frameByteLength(event.data) > MAX_WS_FRAME_BYTES) {
-            server.send(
-              JSON.stringify({
-                error: { code: 413, message: 'WebSocket frame exceeds 256 KB cap' },
-              }),
-            );
+            server.send(JSON.stringify({ error: { code: 413, message: 'WebSocket frame exceeds 256 KB cap' } }));
             server.close(1009, 'Frame too large');
             upstream.close(1000, 'Policy violation');
             return;
           }
           if (!setupSeen && typeof event.data === 'string') {
             const parsed = JSON.parse(event.data);
+            if (hasForbiddenKeys(parsed)) {
+              server.close(1008, 'Invalid payload');
+              upstream.close(1000, 'Policy violation');
+              return;
+            }
             if (parsed && parsed.setup) {
               const payloadModel = normalizeModelName(parsed.setup.model);
-              if (!ALLOWED_LIVE_MODELS.has(payloadModel)) {
+              if (!ALLOWED_LIVE_MODELS.has(payloadModel) || payloadModel !== requestedModel) {
                 server.send(
                   JSON.stringify({
-                    error: {
-                      code: 400,
-                      message: `Disallowed setup model: ${payloadModel}`,
-                    },
+                    error: { code: 400, message: `Disallowed or mismatched setup model: ${payloadModel}` },
                   }),
                 );
                 server.close(1008, 'Disallowed model');
@@ -287,9 +338,7 @@ export default {
               setupSeen = true;
             }
           }
-          if (upstream.readyState === 1) {
-            upstream.send(event.data);
-          }
+          if (upstream.readyState === 1) upstream.send(event.data);
         } catch (err) {
           logEvent('error', 'ws_client_forward_error', { message: err.message });
         }
@@ -297,22 +346,14 @@ export default {
 
       upstream.addEventListener('message', (event) => {
         try {
-          if (server.readyState === 1) {
-            server.send(event.data);
-          }
+          if (server.readyState === 1) server.send(event.data);
         } catch (_) {}
       });
-
       server.addEventListener('close', (e) => {
-        try {
-          upstream.close(e.code || 1000, e.reason || '');
-        } catch (_) {}
+        try { upstream.close(e.code || 1000, e.reason || ''); } catch (_) {}
       });
-
       upstream.addEventListener('close', (e) => {
-        try {
-          server.close(e.code || 1000, e.reason || '');
-        } catch (_) {}
+        try { server.close(e.code || 1000, e.reason || ''); } catch (_) {}
       });
 
       logEvent('info', 'live_session_opened', {
@@ -324,7 +365,12 @@ export default {
     }
 
     if (url.pathname === '/generate' && request.method === 'POST') {
-      const rl = checkRateLimit(`gen:${caller.id}`, GENERATE_LIMIT_PER_MIN);
+      const contentType = request.headers.get('Content-Type') || '';
+      if (!contentType.toLowerCase().includes('application/json')) {
+        return jsonResponse({ error: 'Content-Type must be application/json' }, 415);
+      }
+
+      const rl = checkDualRateLimit('gen', caller, GENERATE_LIMIT_PER_MIN);
       if (!rl.allowed) {
         return jsonResponse(
           { error: 'Rate limit exceeded for /generate' },
@@ -349,6 +395,9 @@ export default {
       } catch (_) {
         return jsonResponse({ error: 'Invalid JSON body' }, 400);
       }
+      if (hasForbiddenKeys(body)) {
+        return jsonResponse({ error: 'Invalid payload keys' }, 400);
+      }
 
       const model = normalizeModelName(body.model || 'gemini-3.5-flash-lite');
       if (!ALLOWED_GENERATE_MODELS.has(model)) {
@@ -368,7 +417,7 @@ export default {
         status: upstreamResp.status,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
-          'Access-Control-Allow-Origin': '*',
+          ...SECURITY_HEADERS,
         },
       });
     }
