@@ -1,0 +1,256 @@
+name: Fame CI/CD (Heavy Zero-Budget)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  quality_gate:
+    name: Worker 1 — Analyze, Audit & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Run full quality & security checks (collect ALL errors)
+        id: checks
+        run: |
+          set +e
+          FAILED=0
+          REPORT="ci_quality_report.txt"
+          : > "$REPORT"
+
+          run_step() {
+            LABEL="$1"; shift
+            echo "=== $LABEL ===" | tee -a "$REPORT"
+            OUT=$("$@" 2>&1); RC=$?
+            if [ $RC -ne 0 ]; then
+              FAILED=1
+              echo "[FAIL rc=$RC] $LABEL" | tee -a "$REPORT"
+              echo "$OUT" | tail -n 140 >> "$REPORT"
+            else
+              echo "[PASS] $LABEL" | tee -a "$REPORT"
+            fi
+            echo "" >> "$REPORT"
+          }
+
+          run_step "flutter pub get" flutter pub get
+          run_step "dart format" dart format lib test
+          run_step "flutter analyze" flutter analyze --no-fatal-infos
+          run_step "Play Protect 4-perm ban" bash -c 'if [ -f android/app/src/main/AndroidManifest.xml ]; then ! grep -qE "READ_SMS|RECEIVE_SMS|BIND_NOTIFICATION_LISTENER_SERVICE|BIND_ACCESSIBILITY_SERVICE|isAccessibilityTool" android/app/src/main/AndroidManifest.xml; else echo "Manifest generated in Worker 2"; fi'
+          run_step "Secret pattern scan" bash -c '! grep -rnE "(sk-[A-Za-z0-9]{20,}|service_role|AIza[0-9A-Za-z\-_]{35})" lib/ shaders/ assets/ 2>/dev/null'
+          run_step "flutter test" flutter test
+
+          cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+          echo "failed=$FAILED" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Auto-report ALL Worker 1 errors to GitHub Issue
+        if: steps.checks.outputs.failed == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="[CI] Full Error Report"
+          BODY=$(printf "Worker 1 failed on commit: %s\n\n\`\`\`text\n%s\n\`\`\`" "${{ github.sha }}" "$(head -c 58000 ci_quality_report.txt)")
+          EXISTING=$(gh issue list --state open --search "in:title $TITLE" --json number --jq '.[0].number // empty')
+          [ -n "$EXISTING" ] && gh issue edit "$EXISTING" --body "$BODY" || gh issue create --title "$TITLE" --body "$BODY"
+          exit 1
+
+  build_android_releases:
+    name: Worker 2 — Icons, Signed APKs, .apks Bundle & AAB
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Bootstrap Android runner (if missing)
+        run: |
+          if [ ! -f android/gradlew ]; then
+            flutter create --org com.uzair --project-name fame --platforms=android .
+            git checkout -- lib test pubspec.yaml analysis_options.yaml .gitignore PRIVACY_POLICY.md firestore.rules 2>/dev/null || true
+          fi
+
+      - name: Generate Custom Fame App Icons (All 5 Densities, Square + Round)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil
+          python3 - << 'PYEOF'
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          src = None
+          for cand in ["assets/icon/app_icon.png", "assets/icon/app_icon.jpg"]:
+            if Path(cand).exists():
+              src = Image.open(cand).convert("RGBA")
+              break
+          if src is None:
+            print("No custom icon found; keeping default.")
+            raise SystemExit(0)
+
+          sizes = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
+          res_root = Path("android/app/src/main/res")
+          for density, px in sizes.items():
+            d = res_root / f"mipmap-{density}"
+            d.mkdir(parents=True, exist_ok=True)
+            resized = src.resize((px, px), Image.Resampling.LANCZOS)
+            resized.save(d / "ic_launcher.png", "PNG")
+            mask = Image.new("L", (px, px), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, px - 1, px - 1), fill=255)
+            rnd = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+            rnd.paste(resized, (0, 0), mask)
+            rnd.save(d / "ic_launcher_round.png", "PNG")
+          print("Custom Fame icons generated for all 5 densities!")
+          PYEOF
+
+      - name: Decode Keystore & Firebase Secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > android/app/google-services.json
+            echo "Decoded google-services.json"
+          fi
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+            printf "storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=upload-keystore.jks\n" \
+              "$KEYSTORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
+            echo "Decoded upload-keystore.jks"
+          fi
+
+      - name: Build Split APKs, App Bundle & Bundletool .apks (collect ALL errors)
+        id: build
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set +e
+          FAILED=0
+          REPORT="ci_build_report.txt"
+          : > "$REPORT"
+
+          run_build() {
+            LABEL="$1"; shift
+            echo "=== $LABEL ===" | tee -a "$REPORT"
+            OUT=$("$@" 2>&1); RC=$?
+            if [ $RC -ne 0 ]; then
+              FAILED=1
+              echo "[FAIL rc=$RC] $LABEL" | tee -a "$REPORT"
+              echo "$OUT" | tail -n 160 >> "$REPORT"
+            else
+              echo "[PASS] $LABEL" | tee -a "$REPORT"
+            fi
+            echo "" >> "$REPORT"
+          }
+
+          run_build "flutter pub get" flutter pub get
+          run_build "build split APKs" flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/symbols
+          run_build "build appbundle (AAB)" flutter build appbundle --release --obfuscate --split-debug-info=build/symbols
+
+          if [ -f "build/app/outputs/bundle/release/app-release.aab" ]; then
+            mkdir -p dist
+            curl -sSL -o bundletool.jar \
+              "https://github.com/google/bundletool/releases/download/1.18.1/bundletool-all-1.18.1.jar"
+            AAB="build/app/outputs/bundle/release/app-release.aab"
+            if [ -f android/app/upload-keystore.jks ]; then
+              run_build "bundletool signed .apks" java -jar bundletool.jar build-apks \
+                --bundle="$AAB" \
+                --output=dist/fame.apks \
+                --ks=android/app/upload-keystore.jks \
+                --ks-pass="pass:$KEYSTORE_PASSWORD" \
+                --ks-key-alias="$KEY_ALIAS" \
+                --key-pass="pass:$KEY_PASSWORD"
+            else
+              run_build "bundletool .apks" java -jar bundletool.jar build-apks \
+                --bundle="$AAB" \
+                --output=dist/fame.apks
+            fi
+            cp "$AAB" dist/fame.aab
+            cat << 'TXT' > dist/INSTALL.txt
+          Fame v1.0.0 — Install Guide
+          1. Direct install: download the split APK (arm64-v8a) from fame-split-apks artifact.
+          2. Bundle install: install fame.apks using SAI (Split APKs Installer) or bundletool.
+          3. Store upload: upload fame.aab from fame-aab artifact.
+          TXT
+            (cd dist && zip -r ../fame-apks-bundle.zip fame.apks INSTALL.txt)
+          fi
+
+          cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+          echo "failed=$FAILED" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Auto-report ALL Worker 2 build errors to GitHub Issue
+        if: steps.build.outputs.failed == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="[CI] Full Error Report"
+          BODY=$(printf "Worker 2 build failed on commit: %s\n\n\`\`\`text\n%s\n\`\`\`" "${{ github.sha }}" "$(head -c 58000 ci_build_report.txt)")
+          EXISTING=$(gh issue list --state open --search "in:title $TITLE" --json number --jq '.[0].number // empty')
+          [ -n "$EXISTING" ] && gh issue edit "$EXISTING" --body "$BODY" || gh issue create --title "$TITLE" --body "$BODY"
+          exit 1
+
+      - name: Upload Artifact 1 — Split APKs (Direct Install)
+        if: steps.build.outputs.failed == '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fame-split-apks
+          path: build/app/outputs/flutter-apk/*.apk
+
+      - name: Upload Artifact 2 — AAB (Store Upload)
+        if: steps.build.outputs.failed == '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fame-aab
+          path: dist/fame.aab
+
+      - name: Upload Artifact 3 — Signed .apks Bundle (.zip)
+        if: steps.build.outputs.failed == '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fame-apks-bundle
+          path: fame-apks-bundle.zip
+
+      - name: Auto-close error report issue on clean green build
+        if: steps.build.outputs.failed == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          EXISTING=$(gh issue list --state open --search "in:title [CI] Full Error Report" --json number --jq '.[0].number // empty')
+          [ -n "$EXISTING" ] && gh issue close "$EXISTING" --comment "Resolved on commit ${{ github.sha }}" || true
+
+      - name: Auto-create GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v') && steps.build.outputs.failed == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/fame.aab fame-apks-bundle.zip build/app/outputs/flutter-apk/*.apk \
+            --title "Fame ${GITHUB_REF_NAME}" \
+            --generate-notes --latest || true
