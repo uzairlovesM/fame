@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
 import '../../domain/engine/character_roster.dart';
 import '../../domain/models/character_profile.dart';
@@ -17,10 +18,34 @@ class CharacterGalleryScreen extends StatefulWidget {
 
 class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
   _GenderFilter _filter = _GenderFilter.all;
+  Map<String, int> _bondOverrides = const <String, int>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _loadBonds();
+  }
+
+  Future<void> _loadBonds() async {
+    try {
+      final stored = await FameDatabase.instance.allBonds();
+      if (!mounted) return;
+      setState(() => _bondOverrides = stored);
+    } on Object catch (_) {}
+  }
+
+  Future<void> _openCall(CharacterProfile character) async {
+    await LiveVoiceCallScreen.open(context, character);
+    await _loadBonds();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final chars = CharacterRoster.defaults.where((c) {
+    final chars = CharacterRoster.defaults
+        .map((c) => _bondOverrides.containsKey(c.id)
+            ? c.copyWith(relationshipBond: _bondOverrides[c.id])
+            : c)
+        .where((c) {
       return switch (_filter) {
         _GenderFilter.all => true,
         _GenderFilter.female => c.gender == VoiceGender.female,
@@ -43,10 +68,11 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
         actions: [
           IconButton(
             tooltip: 'Settings & Proxy Health',
-            onPressed: () {
-              Navigator.of(context).push(
+            onPressed: () async {
+              await Navigator.of(context).push(
                 MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
               );
+              await _loadBonds();
             },
             icon: const Icon(Icons.tune_rounded, color: FameTheme.accentGold),
           ),
@@ -76,7 +102,10 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
                 mainAxisSpacing: 12,
               ),
               itemCount: chars.length,
-              itemBuilder: (_, index) => _CharacterCard(character: chars[index]),
+              itemBuilder: (_, index) => _CharacterCard(
+                character: chars[index],
+                onTap: () => _openCall(chars[index]),
+              ),
             ),
           ),
         ],
@@ -102,15 +131,19 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
 }
 
 class _CharacterCard extends StatelessWidget {
-  const _CharacterCard({required this.character});
+  const _CharacterCard({
+    required this.character,
+    required this.onTap,
+  });
 
   final CharacterProfile character;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final accent = Color(character.accentColorValue);
     return GestureDetector(
-      onTap: () => LiveVoiceCallScreen.open(context, character),
+      onTap: onTap,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(20),
         child: Stack(
@@ -190,7 +223,7 @@ class _CharacterCard extends StatelessWidget {
                       ),
                       Container(
                         padding: const EdgeInsets.all(7),
-                        decoration: BoxDecoration(
+                        decoration: const BoxDecoration(
                           color: FameTheme.success,
                           shape: BoxShape.circle,
                         ),
