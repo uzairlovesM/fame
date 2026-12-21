@@ -12,23 +12,28 @@ enum VoiceCallState {
 }
 
 /// Manages call states, safe barge-in transitions, and one-pole amplitude
-/// smoothing (28 waveform bars at 10–30 Hz without flooding full widget trees).
+/// smoothing (28 stable waveform bars at 10–30 Hz without layout jumping).
 class VoiceWaveformFilter {
-  VoiceWaveformFilter({this.barCount = 28, this.alpha = 0.35});
+  VoiceWaveformFilter({this.barCount = 28, this.alpha = 0.35})
+      : _bars = List<double>.filled(barCount, 0.0, growable: true);
 
   final int barCount;
   final double alpha;
   double _smoothed = 0.0;
-  final List<double> _bars = [];
+  final List<double> _bars;
 
   double get level => _smoothed;
-  List<double> get bars => List.unmodifiable(_bars);
+  List<double> get bars => List<double>.unmodifiable(_bars);
 
   double pushSample(double rawLevel, VoiceCallState state) {
     final reactive =
         state == VoiceCallState.listening || state == VoiceCallState.speaking;
     if (!reactive) {
       _smoothed = 0.0;
+      _bars.add(0.0);
+      if (_bars.length > barCount) {
+        _bars.removeAt(0);
+      }
       return 0.0;
     }
     final clamped = rawLevel.clamp(0.0, 1.0);
@@ -42,7 +47,9 @@ class VoiceWaveformFilter {
 
   void clear() {
     _smoothed = 0.0;
-    _bars.clear();
+    _bars
+      ..clear()
+      ..addAll(List<double>.filled(barCount, 0.0));
   }
 
   double pseudoSpeakingPulse(double phase) =>
