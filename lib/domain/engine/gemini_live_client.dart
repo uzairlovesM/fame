@@ -56,6 +56,7 @@ class GeminiLiveProxyClient {
   StreamSubscription<dynamic>? _subscription;
   LiveSessionPhase _phase = LiveSessionPhase.idle;
   String? _resumptionHandle;
+  Timer? _setupTimer;
 
   final StreamController<LiveServerEvent> _events =
       StreamController<LiveServerEvent>.broadcast();
@@ -270,7 +271,6 @@ class GeminiLiveProxyClient {
       callVibe: callVibe,
       recentMemories: recentMemories,
     );
-    final languageCode = resolveLanguageCode(character, lockedLanguage);
     final activeResumeHandle =
         resetResumption ? null : (resumeHandle ?? _resumptionHandle);
 
@@ -285,11 +285,12 @@ class GeminiLiveProxyClient {
                 'voiceName': character.voiceName,
               },
             },
-            'languageCode': languageCode,
           },
-          'thinkingConfig': <String, dynamic>{
-            'thinkingLevel': thinkingLevel.apiValue,
-          },
+          if (modelId == 'gemini-4-live' ||
+              modelId == 'gemini-3.8-live-extended-thinking')
+            'thinkingConfig': <String, dynamic>{
+              'thinkingLevel': thinkingLevel.apiValue,
+            },
         },
         'systemInstruction': <String, dynamic>{
           'parts': <Map<String, String>>[
@@ -325,12 +326,33 @@ class GeminiLiveProxyClient {
         }
       },
       onDone: () {
+        _setupTimer?.cancel();
         _channel = null;
         if (_phase != LiveSessionPhase.error) {
           _phase = LiveSessionPhase.closed;
+          if (!_events.isClosed) {
+            _events.add(
+              LiveServerEvent(
+                errorMessage: sanitizeErrorMessage(
+                  'Session closed (${channel.closeCode ?? 'no code'}) '
+                  '${channel.closeReason ?? ''}',
+                ),
+              ),
+            );
+          }
         }
       },
     );
+
+    _setupTimer = Timer(const Duration(seconds: 15), () {
+      if (_phase != LiveSessionPhase.awaitingSetup || _events.isClosed) return;
+      _phase = LiveSessionPhase.error;
+      _events.add(
+        const LiveServerEvent(
+          errorMessage: 'Setup timed out. Tap Retry or Switch Model.',
+        ),
+      );
+    });
   }
 
   /// Streams 16 kHz PCM audio only after the server confirms `setupComplete`.
@@ -359,11 +381,19 @@ class GeminiLiveProxyClient {
   }
 
   void _handleMessage(dynamic raw) {
-    if (raw is! String) return;
-    final event = parseServerMessage(raw);
+    final String text;
+    if (raw is String) {
+      text = raw;
+    } else if (raw is List<int>) {
+      text = utf8.decode(raw, allowMalformed: true);
+    } else {
+      return;
+    }
+    final event = parseServerMessage(text);
     if (event == null) return;
 
     if (event.setupComplete) {
+      _setupTimer?.cancel();
       _phase = LiveSessionPhase.active;
     }
     if (event.sessionResumptionHandle != null) {
@@ -380,6 +410,7 @@ class GeminiLiveProxyClient {
 
   Future<void> disconnect() async {
     _phase = LiveSessionPhase.closing;
+    _setupTimer?.cancel();
     await _subscription?.cancel();
     _subscription = null;
     await _channel?.sink.close();

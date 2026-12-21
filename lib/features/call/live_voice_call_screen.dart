@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_pcm_sound/flutter_pcm_sound.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:http/http.dart' as http;
 import 'package:record/record.dart';
 
 import '../../core/auth/auth_service.dart';
@@ -48,7 +50,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   final VoiceWaveformFilter _filter = VoiceWaveformFilter();
 
   VoiceCallState _state = VoiceCallState.connecting;
-  ThinkingLevel _thinking = ThinkingLevel.high;
+  ThinkingLevel _thinking = ThinkingLevel.low;
   String _activeModel = 'gemini-4-live';
   String? _lockedLanguage;
   bool _muted = false;
@@ -62,6 +64,11 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   int _receivedPcmBytes = 0;
   bool _savedCallRecord = false;
   bool _disposed = false;
+  bool _dropAudio = false;
+  bool _ending = false;
+  DateTime _playUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  final StringBuffer _transcript = StringBuffer();
+  String _lastSpeaker = '';
 
   Timer? _clock;
   Timer? _waveTimer;
@@ -162,11 +169,15 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           encoder: AudioEncoder.pcm16bits,
           sampleRate: AppConfig.micSampleRateHz,
           numChannels: 1,
+          echoCancel: true,
+          noiseSuppress: true,
+          autoGain: true,
         ),
       );
       _micSub = stream.listen(
         (chunk) {
           if (_muted || !_client.isReadyForAudio) return;
+          if (!_autoBargeIn && DateTime.now().isBefore(_playUntil)) return;
           _client.sendPcm16kAudio(chunk);
         },
         onError: (Object error) {
@@ -192,6 +203,8 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       _caption = 'Dialing ${widget.character.name} (${widget.character.voiceName})...';
     });
 
+    _dropAudio = false;
+    _playUntil = DateTime.now();
     await _sub?.cancel();
     _sub = _client.events.listen((event) {
       if (!mounted) return;
@@ -209,7 +222,12 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           _caption =
               'Connected · Speak naturally in ${widget.character.languages.join(", ")}';
         });
-        _initPcmOutput();
+        _initPcmOutput().then((_) {
+          if (_disposed) return;
+          _client.sendTextUtterance(
+            '(The call just connected. Greet the caller first, briefly.)',
+          );
+        });
         _startMicCapture();
         return;
       }
@@ -218,7 +236,17 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           _caption = 'Session renewing soon (${event.goAwayTimeLeft} left)...';
         });
       }
-      if (event.audioPcm24k != null && event.audioPcm24k!.isNotEmpty) {
+      _addTranscript('Caller', event.inputTranscription);
+      _addTranscript(widget.character.name, event.outputTranscription);
+      if (event.turnComplete) _dropAudio = false;
+      if (!_dropAudio &&
+          event.audioPcm24k != null &&
+          event.audioPcm24k!.isNotEmpty) {
+        final now = DateTime.now();
+        final base = _playUntil.isAfter(now) ? _playUntil : now;
+        _playUntil = base.add(
+          Duration(microseconds: event.audioPcm24k!.length * 1000000 ~/ 48000),
+        );
         _receivedPcmBytes += event.audioPcm24k!.length;
         _feedPcmOutput(event.audioPcm24k!);
         if (_state != VoiceCallState.speaking) {
@@ -226,6 +254,8 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
         }
       }
       if (event.interrupted) {
+        _playUntil = DateTime.now();
+        _dropAudio = false;
         _resetPcmOutput();
         setState(() {
           _state = VoiceCallState.listening;
@@ -237,7 +267,9 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           event.inputTranscription!.trim().isNotEmpty) {
         _lastTranscriptSnippet = event.inputTranscription!.trim();
       }
-      if (event.transcriptText != null && event.transcriptText!.isNotEmpty) {
+      if (!_dropAudio &&
+          event.transcriptText != null &&
+          event.transcriptText!.isNotEmpty) {
         _lastTranscriptSnippet = event.transcriptText!.trim();
         setState(() {
           _state = VoiceCallState.speaking;
@@ -299,14 +331,64 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     }
   }
 
+  void _addTranscript(String speaker, String? text) {
+    if (text == null || text.isEmpty) return;
+    if (speaker != _lastSpeaker) {
+      _transcript.write('\n$speaker: ');
+      _lastSpeaker = speaker;
+    }
+    _transcript.write(text);
+  }
+
+  void _tapInterrupt() {
+    if (_state != VoiceCallState.speaking &&
+        !DateTime.now().isBefore(_playUntil)) {
+      return;
+    }
+    HapticFeedback.selectionClick();
+    _dropAudio = _state == VoiceCallState.speaking;
+    _playUntil = DateTime.now();
+    _resetPcmOutput();
+    setState(() {
+      _state = VoiceCallState.listening;
+      _caption = 'Listening...';
+    });
+  }
+
+  Future<String?> _fetchSummary() async {
+    var text = _transcript.toString().trim();
+    if (text.isEmpty || _usingByokDirect) return null;
+    if (text.length > 3000) text = text.substring(text.length - 3000);
+    try {
+      final token = await AuthService.instance.getIdToken();
+      if (token == null) return null;
+      final res = await http
+          .post(
+            Uri.parse(AppConfig.proxySummarizeUrl),
+            headers: <String, String>{
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode(<String, String>{'transcript': text}),
+          )
+          .timeout(const Duration(seconds: 4));
+      if (res.statusCode != 200) return null;
+      final body = jsonDecode(utf8.decode(res.bodyBytes));
+      return (body as Map<String, dynamic>)['summary'] as String?;
+    } on Object catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _persistCallSummaryIfNeeded() async {
     if (_savedCallRecord || _elapsedSec < 5) return;
     _savedCallRecord = true;
-    final summary = _lastTranscriptSnippet.isNotEmpty
+    final fallback = _lastTranscriptSnippet.isNotEmpty
         ? _lastTranscriptSnippet.length > 180
             ? _lastTranscriptSnippet.substring(0, 180)
             : _lastTranscriptSnippet
         : 'Voice call with ${widget.character.name} (${_formatTime(_elapsedSec)})';
+    final summary = await _fetchSummary() ?? fallback;
     final bondDelta = (_elapsedSec ~/ 60 + 1).clamp(1, 5);
     try {
       await FameDatabase.instance.insertCall(
@@ -372,11 +454,16 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       body: Stack(
         fit: StackFit.expand,
         children: [
-          Image.asset(widget.character.portraitAsset, fit: BoxFit.cover),
-          BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-            child: Container(color: const Color(0xCC0C0D14)),
+          RepaintBoundary(
+            child: ImageFiltered(
+              imageFilter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+              child: Image.asset(
+                widget.character.portraitAsset,
+                fit: BoxFit.cover,
+              ),
+            ),
           ),
+          const ColoredBox(color: Color(0xCC0C0D14)),
           SafeArea(
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
@@ -406,7 +493,9 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                     ],
                   ),
                   const Spacer(),
-                  Container(
+                  GestureDetector(
+                    onTap: _tapInterrupt,
+                    child: Container(
                     width: 148,
                     height: 148,
                     padding: const EdgeInsets.all(5),
@@ -423,6 +512,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                         fit: BoxFit.cover,
                       ),
                     ),
+                  ),
                   ),
                   const SizedBox(height: 16),
                   Text(
@@ -539,7 +629,10 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                         color: FameTheme.danger,
                         size: 64,
                         onTap: () async {
+                          if (_ending) return;
+                          _ending = true;
                           HapticFeedback.mediumImpact();
+                          setState(() => _caption = 'Saving call memory...');
                           await _persistCallSummaryIfNeeded();
                           if (context.mounted) {
                             Navigator.of(context).pop();

@@ -128,6 +128,11 @@ const frameLen = (d) => (typeof d === 'string' ? new TextEncoder().encode(d).len
 function enrichSetupPayload(parsed) {
   if (!parsed || !parsed.setup || typeof parsed.setup !== 'object') return parsed;
   const setup = parsed.setup;
+  const model = normModel(setup.model);
+  const gen = setup.generationConfig || {};
+  if (gen.speechConfig) delete gen.speechConfig.languageCode;
+  if (model !== 'gemini-4-live' && model !== 'gemini-3.8-live-extended-thinking') delete gen.thinkingConfig;
+  if (model === 'gemini-2.5-flash-native-audio-dialog') setup.model = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
   const existingSys = setup.systemInstruction && Array.isArray(setup.systemInstruction.parts) ? setup.systemInstruction.parts : [];
   setup.systemInstruction = { parts: [...existingSys, { text: MASTER_VOICE_REALISM_PROMPT }] };
   if (!setup.realtimeInputConfig || typeof setup.realtimeInputConfig !== 'object') setup.realtimeInputConfig = {};
@@ -197,6 +202,7 @@ export default {
       }
       const [client, server] = Object.values(new WebSocketPair());
       server.accept();
+      upstream.binaryType = 'arraybuffer';
       upstream.accept();
       let setupSeen = false, wStart = Date.now(), wCount = 0;
       server.addEventListener('message', (ev) => {
@@ -219,11 +225,11 @@ export default {
           if (upstream.readyState === 1) upstream.send(ev.data);
         } catch (e) { logEvent('error', 'ws_forward_error', { message: redactSecrets(e?.message || e, env) }); }
       });
-      upstream.addEventListener('message', (ev) => { try { if (server.readyState === 1) server.send(ev.data); } catch (_) {} });
+      upstream.addEventListener('message', (ev) => { try { if (server.readyState === 1) server.send(typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data)); } catch (e) { logEvent('error', 'ws_upstream_forward_error', { message: redactSecrets(e?.message || e, env) }); } });
       upstream.addEventListener('error', (e) => { logEvent('error', 'upstream_ws_error', { model: requestedModel, message: redactSecrets(e?.message || 'ws error', env) }); try { server.close(1011, 'Upstream error'); } catch (_) {} });
       server.addEventListener('error', (e) => { logEvent('error', 'client_ws_error', { model: requestedModel, message: redactSecrets(e?.message || 'ws error', env) }); try { upstream.close(1011, 'Client error'); } catch (_) {} });
       server.addEventListener('close', (e) => { try { upstream.close(e.code || 1000, e.reason || ''); } catch (_) {} });
-      upstream.addEventListener('close', (e) => { try { server.close(e.code || 1000, redactSecrets(e.reason || '', env, 120)); } catch (_) {} });
+      upstream.addEventListener('close', (e) => { try { server.close(e.code === 1005 || e.code === 1006 ? 1011 : e.code || 1000, redactSecrets(e.reason || '', env, 100)); } catch (_) {} });
       logEvent('info', 'live_session_opened', { model: requestedModel, promptVersion: REMOTE_CONFIG.promptVersion, authenticated: caller.authenticated });
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -250,7 +256,7 @@ export default {
       if (!ALLOWED_GENERATE_MODELS.has(model)) return jsonResponse({ error: 'Model not allowed' }, 400);
       let up;
       try {
-        up = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(env.GEMINI_API_KEY), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body.payload || {}) });
+        up = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(env.GEMINI_API_KEY), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...(body.payload || {}), generationConfig: { ...(body.payload?.generationConfig || {}), maxOutputTokens: 1024 } }) });
       } catch (e) { logEvent('error', 'upstream_generate_fetch_failed', { message: redactSecrets(e?.message || e, env) }); return jsonResponse({ error: 'Upstream generation unreachable' }, 502); }
       return new Response(await up.text(), { status: up.status, headers: { 'Content-Type': 'application/json; charset=utf-8', ...SECURITY_HEADERS } });
     }
