@@ -65,6 +65,25 @@ class GeminiLiveProxyClient {
   bool get isConnected => _channel != null;
   bool get isReadyForAudio => _phase == LiveSessionPhase.active;
 
+  /// Maps user-facing language labels to BCP-47 speechConfig language codes.
+  static String resolveLanguageCode(
+    CharacterProfile character,
+    String? lockedLanguage,
+  ) {
+    final raw = lockedLanguage?.trim().toLowerCase() ?? '';
+    if (raw.isEmpty) return character.defaultLanguageCode;
+    return switch (raw) {
+      'urdu' || 'roman urdu' => 'ur-PK',
+      'english' => character.defaultLanguageCode.startsWith('en-')
+          ? character.defaultLanguageCode
+          : 'en-US',
+      'hindi' => 'hi-IN',
+      'punjabi' => 'pa-PK',
+      'arabic' => 'ar-SA',
+      _ => character.defaultLanguageCode,
+    };
+  }
+
   /// Builds the WebSocket URI for either proxy mode (default) or BYOK direct mode.
   static Uri buildWebSocketUri({
     required String modelId,
@@ -171,6 +190,8 @@ class GeminiLiveProxyClient {
     List<String> recentMemories = const [],
     String? firebaseIdToken,
     String? directByokApiKey,
+    String? resumeHandle,
+    Duration handshakeTimeout = const Duration(seconds: 12),
   }) async {
     await disconnect();
     _phase = LiveSessionPhase.connecting;
@@ -181,6 +202,7 @@ class GeminiLiveProxyClient {
       directByokApiKey: directByokApiKey,
     );
     final channel = WebSocketChannel.connect(wsUri);
+    await channel.ready.timeout(handshakeTimeout);
     _channel = channel;
 
     final systemText = HumanPromptBuilder.buildForCharacter(
@@ -188,6 +210,8 @@ class GeminiLiveProxyClient {
       lockedLanguage: lockedLanguage,
       recentMemories: recentMemories,
     );
+    final languageCode = resolveLanguageCode(character, lockedLanguage);
+    final activeResumeHandle = resumeHandle ?? _resumptionHandle;
 
     final setupPayload = <String, dynamic>{
       'setup': <String, dynamic>{
@@ -200,7 +224,7 @@ class GeminiLiveProxyClient {
                 'voiceName': character.voiceName,
               },
             },
-            'languageCode': character.defaultLanguageCode,
+            'languageCode': languageCode,
           },
           'thinkingConfig': <String, dynamic>{
             'thinkingLevel': thinkingLevel.apiValue,
@@ -210,6 +234,12 @@ class GeminiLiveProxyClient {
           'parts': <Map<String, String>>[
             <String, String>{'text': systemText},
           ],
+        },
+        'inputAudioTranscription': <String, dynamic>{},
+        'outputAudioTranscription': <String, dynamic>{},
+        'sessionResumption': <String, dynamic>{
+          if (activeResumeHandle != null && activeResumeHandle.isNotEmpty)
+            'handle': activeResumeHandle,
         },
         'contextWindowCompression': <String, dynamic>{
           'slidingWindow': <String, dynamic>{},
