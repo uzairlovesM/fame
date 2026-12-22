@@ -1,9 +1,14 @@
 name = "fame-live-proxy"
 main = "worker.js"
-compatibility_date = "2026-12-01"
+compatibility_date = "2026-12-21"
+
+[[d1_databases]]
+binding = "FAME_MEMORY"
+database_name = "fame-memory"
+database_id = "eb145204-438c-4a03-8322-eda65a7e62ef"
 
 [vars]
-# Set FIREBASE_PROJECT_ID in Cloudflare Worker Dashboard -> Settings -> Variables.
-# Protected routes fail closed with HTTP 503 when it is not configured.
+# FIREBASE_PROJECT_ID is configured as a Cloudflare Worker secret/variable matching the Android Firebase project.
+# Protected routes fail closed with HTTP 503 when FIREBASE_PROJECT_ID is not configured.
 # All protected routes require RS256 Firebase ID tokens in Authorization: Bearer.
 # Never store GEMINI_API_KEY in this file; keep it in Cloudflare Encrypted Secrets.

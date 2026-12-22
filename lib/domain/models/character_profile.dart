@@ -1,6 +1,7 @@
 enum VoiceGender { female, male }
 
 enum ThinkingLevel {
+  minimal('MINIMAL', 'Instant (Default)'),
   low('LOW', 'Fast & Light'),
   medium('MEDIUM', 'Balanced'),
   high('HIGH', 'Deep Human Reasoning');

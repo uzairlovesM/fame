@@ -12,7 +12,8 @@ class FameRemoteConfig {
     this.maintenanceMessage = '',
     this.announcementBanner = '',
     this.defaultModel = 'gemini-4-live',
-    this.defaultThinkingLevel = 'HIGH',
+    this.defaultThinkingLevel = 'MINIMAL',
+    this.activeModels = const <String>['gemini-4-live', 'gemini-live-1'],
     this.enableByok = true,
     this.enableGuestLogin = true,
     this.enableCallHistory = true,
@@ -26,6 +27,7 @@ class FameRemoteConfig {
   final String announcementBanner;
   final String defaultModel;
   final String defaultThinkingLevel;
+  final List<String> activeModels;
   final bool enableByok;
   final bool enableGuestLogin;
   final bool enableCallHistory;
@@ -33,6 +35,10 @@ class FameRemoteConfig {
 
   static FameRemoteConfig fromJson(Map<String, dynamic> map) {
     final flags = map['featureFlags'] as Map<String, dynamic>?;
+    final rawModels = map['activeModels'];
+    final models = rawModels is List
+        ? rawModels.whereType<String>().where((m) => m.trim().isNotEmpty).toList()
+        : const <String>['gemini-4-live', 'gemini-live-1'];
     return FameRemoteConfig(
       configVersion: (map['configVersion'] as String?) ?? 'local-default',
       promptVersion: (map['promptVersion'] as String?) ?? 'local-default',
@@ -40,7 +46,8 @@ class FameRemoteConfig {
       maintenanceMessage: (map['maintenanceMessage'] as String?) ?? '',
       announcementBanner: (map['announcementBanner'] as String?) ?? '',
       defaultModel: (map['defaultModel'] as String?) ?? 'gemini-4-live',
-      defaultThinkingLevel: (map['defaultThinkingLevel'] as String?) ?? 'HIGH',
+      defaultThinkingLevel: (map['defaultThinkingLevel'] as String?) ?? 'MINIMAL',
+      activeModels: models.isEmpty ? const <String>['gemini-4-live', 'gemini-live-1'] : models,
       enableByok: (flags?['enableByok'] as bool?) ?? true,
       enableGuestLogin: (flags?['enableGuestLogin'] as bool?) ?? true,
       enableCallHistory: (flags?['enableCallHistory'] as bool?) ?? true,
