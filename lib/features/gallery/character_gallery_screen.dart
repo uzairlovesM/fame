@@ -99,6 +99,7 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
                         character.portraitAsset,
                         width: 76,
                         height: 92,
+                        cacheWidth: 228,
                         fit: BoxFit.cover,
                       ),
                     ),
@@ -320,9 +321,9 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
           Expanded(
             child: GridView.builder(
               padding: const EdgeInsets.all(14),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 2,
-                childAspectRatio: 0.67,
+                mainAxisExtent: MediaQuery.textScalerOf(context).scale(14) > 18 ? 292 : 256,
                 crossAxisSpacing: 12,
                 mainAxisSpacing: 12,
               ),
@@ -376,6 +377,7 @@ class _CharacterCard extends StatelessWidget {
           children: [
             Image.asset(
               character.portraitAsset,
+              cacheWidth: 420,
               fit: BoxFit.cover,
               errorBuilder: (_, __, ___) => Container(color: FameTheme.surfaceAlt),
             ),

@@ -32,7 +32,7 @@ void main() {
     expect(ModelRouter.nextFailoverModel('unknown-model'), isNull);
   });
 
-  test('HumanPromptBuilder includes anti-robotic XML blocks and language lock', () {
+  test('HumanPromptBuilder stays concise, natural, and enforces language lock', () {
     final prompt = HumanPromptBuilder.buildForCharacter(
       CharacterRoster.defaults.first,
       lockedLanguage: 'Urdu',
@@ -40,14 +40,11 @@ void main() {
       callVibe: 'Late-Night Listener',
       recentMemories: const ['Talked about late-night coding'],
     );
-    expect(prompt.contains('<audible_behaviors>'), isTrue);
-    expect(prompt.contains('<contrasting_examples>'), isTrue);
-    expect(prompt.contains('<recap>'), isTrue);
-    expect(prompt.contains('Caller name: Uzair'), isTrue);
+    expect(prompt.length, lessThan(800));
+    expect(prompt.contains('Caller: Uzair'), isTrue);
     expect(prompt.contains('Late-Night Listener'), isTrue);
-    expect(prompt.contains('UNMISTAKABLY IN Urdu'), isTrue);
+    expect(prompt.contains('Speak in Urdu'), isTrue);
     expect(prompt.contains('late-night coding'), isTrue);
-    expect(prompt.indexOf('<identity>'), lessThan(prompt.indexOf('<recap>')));
   });
 
   test('VoiceWaveformFilter pre-fills bars and ignores noise while thinking', () {
@@ -165,6 +162,10 @@ void main() {
     expect(accepted.hasCurrentPrivacyConsent(UserProfilePrefs.currentPrivacyPolicyVersion), isTrue);
     expect(accepted.hasCurrentPrivacyConsent('next-policy'), isFalse);
     expect(skipped.hasCurrentPrivacyConsent(UserProfilePrefs.currentPrivacyPolicyVersion), isFalse);
+    expect(skipped.autoBargeIn, isFalse);
+    final updated = skipped.copyWith(autoBargeIn: true);
+    final roundTrip = UserProfilePrefs.fromMap(updated.toMap());
+    expect(roundTrip.autoBargeIn, isTrue);
   });
 
   test('AuthService enforces password strength and anti-enumeration error mapping', () {
@@ -180,5 +181,19 @@ void main() {
         AuthService.genericAuthErrorMessage(FirebaseAuthException(code: 'wrong-password'));
     expect(userNotFound, wrongPass);
     expect(userNotFound, 'Invalid email or password.');
+  });
+
+  test('GeminiLiveProxyClient parses interactionStatus and defaults to MINIMAL thinking', () {
+    expect(ThinkingLevel.minimal.apiValue, 'MINIMAL');
+    final ev1 = GeminiLiveProxyClient.parseServerMessage(
+      '{"serverContent": {"turnComplete": true, "interactionStatus": "IN_PROGRESS"}}',
+    );
+    expect(ev1?.turnComplete, isTrue);
+    expect(ev1?.interactionStatus, 'IN_PROGRESS');
+
+    final ev2 = GeminiLiveProxyClient.parseServerMessage(
+      '{"serverContent": {"turnComplete": true, "interaction_status": "IDLE"}}',
+    );
+    expect(ev2?.interactionStatus, 'IDLE');
   });
 }

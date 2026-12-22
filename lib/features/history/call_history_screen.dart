@@ -20,6 +20,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
   List<CallHistoryRecord> _calls = const <CallHistoryRecord>[];
   String _query = '';
   bool _loading = true;
+  String? _loadError;
 
   @override
   void initState() {
@@ -34,15 +35,27 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
   }
 
   Future<void> _load() async {
-    List<CallHistoryRecord> rows = const <CallHistoryRecord>[];
-    try {
-      rows = await FameDatabase.instance.listCalls(AuthService.instance.requireCurrentUid(), limit: 100);
-    } on Object catch (_) {}
-    if (!mounted) return;
     setState(() {
-      _calls = rows;
-      _loading = false;
+      _loading = true;
+      _loadError = null;
     });
+    try {
+      final rows = await FameDatabase.instance.listCalls(
+        AuthService.instance.requireCurrentUid(),
+        limit: 100,
+      );
+      if (!mounted) return;
+      setState(() {
+        _calls = rows;
+        _loading = false;
+      });
+    } on Object catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loadError = 'Could not load call history from local storage.';
+        _loading = false;
+      });
+    }
   }
 
   Future<void> _confirmDelete(CallHistoryRecord record) async {
@@ -121,7 +134,21 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
-                : filtered.isEmpty
+                : _loadError != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(_loadError!, textAlign: TextAlign.center, style: const TextStyle(color: FameTheme.danger)),
+                              const SizedBox(height: 12),
+                              FilledButton.icon(onPressed: _load, icon: const Icon(Icons.refresh_rounded), label: const Text('Retry')),
+                            ],
+                          ),
+                        ),
+                      )
+                    : filtered.isEmpty
                     ? const Center(
                         child: Padding(
                           padding: EdgeInsets.all(24),

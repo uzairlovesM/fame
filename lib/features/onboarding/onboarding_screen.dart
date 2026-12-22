@@ -58,25 +58,28 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   Future<void> _finish({bool skipped = false}) async {
     if (_saving) return;
     setState(() => _saving = true);
-    final prefs = UserProfilePrefs(
-      displayName: _nameCtrl.text.trim(),
-      preferredLanguage: _selectedLanguage,
-      callVibe: _selectedVibe,
-      voicePreference: _voicePreference,
-      privacyAccepted: !skipped && _privacyAccepted,
-      privacyPolicyVersion: !skipped && _privacyAccepted
-          ? UserProfilePrefs.currentPrivacyPolicyVersion
-          : '',
-      privacyAcceptedAtMs: !skipped && _privacyAccepted
-          ? DateTime.now().millisecondsSinceEpoch
-          : null,
-      onboardingCompleted: true,
-    );
     try {
-      await FameDatabase.instance.saveUserProfile(
-        AuthService.instance.requireCurrentUid(),
-        prefs,
-      );
+      final uid = AuthService.instance.requireCurrentUid();
+      final existing = await FameDatabase.instance.getUserProfile(uid);
+      final acceptedNow = !skipped && _privacyAccepted;
+      final enteredName = _nameCtrl.text.trim();
+      final prefs = skipped
+          ? existing.copyWith(onboardingCompleted: true)
+          : existing.copyWith(
+              displayName: enteredName.isNotEmpty ? enteredName : existing.displayName,
+              preferredLanguage: _selectedLanguage,
+              callVibe: _selectedVibe,
+              voicePreference: _voicePreference,
+              privacyAccepted: acceptedNow || existing.privacyAccepted,
+              privacyPolicyVersion: acceptedNow
+                  ? UserProfilePrefs.currentPrivacyPolicyVersion
+                  : existing.privacyPolicyVersion,
+              privacyAcceptedAtMs: acceptedNow
+                  ? DateTime.now().millisecondsSinceEpoch
+                  : existing.privacyAcceptedAtMs,
+              onboardingCompleted: true,
+            );
+      await FameDatabase.instance.saveUserProfile(uid, prefs);
     } on Object catch (_) {}
     if (!mounted) return;
     widget.onCompleted();

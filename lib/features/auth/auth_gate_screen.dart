@@ -2,6 +2,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/auth/auth_service.dart';
+import '../../core/config/remote_config_service.dart';
 import '../../core/theme/fame_theme.dart';
 
 /// Cinematic auth guard; protected app content is unavailable until Firebase initializes and a user signs in.
@@ -459,20 +460,21 @@ class _FameSignInViewState extends State<_FameSignInView> {
                               ],
                             ),
                             const SizedBox(height: 4),
-                            OutlinedButton.icon(
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: FameTheme.accentCyan,
-                                side: BorderSide(
-                                  color: FameTheme.accentCyan.withValues(alpha: 0.45),
+                            if (RemoteConfigService.instance.current.enableGuestLogin)
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: FameTheme.accentCyan,
+                                  side: BorderSide(
+                                    color: FameTheme.accentCyan.withValues(alpha: 0.45),
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(14),
+                                  ),
                                 ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
+                                onPressed: _busy ? null : _continueAsGuest,
+                                icon: const Icon(Icons.person_outline_rounded, size: 18),
+                                label: const Text('Continue as Guest'),
                               ),
-                              onPressed: _busy ? null : _continueAsGuest,
-                              icon: const Icon(Icons.person_outline_rounded, size: 18),
-                              label: const Text('Continue as Guest'),
-                            ),
                           ],
                         ),
                       ),

@@ -50,6 +50,7 @@ class UserProfilePrefs {
     this.privacyPolicyVersion = '',
     this.privacyAcceptedAtMs,
     this.onboardingCompleted = false,
+    this.autoBargeIn = false,
   });
 
   final String displayName;
@@ -60,6 +61,7 @@ class UserProfilePrefs {
   final String privacyPolicyVersion;
   final int? privacyAcceptedAtMs;
   final bool onboardingCompleted;
+  final bool autoBargeIn;
 
   bool hasCurrentPrivacyConsent(String requiredVersion) =>
       privacyAccepted &&
@@ -77,6 +79,7 @@ class UserProfilePrefs {
     int? privacyAcceptedAtMs,
     bool clearPrivacyAcceptedAt = false,
     bool? onboardingCompleted,
+    bool? autoBargeIn,
   }) => UserProfilePrefs(
         displayName: displayName ?? this.displayName,
         preferredLanguage: preferredLanguage ?? this.preferredLanguage,
@@ -88,6 +91,7 @@ class UserProfilePrefs {
             ? null
             : (privacyAcceptedAtMs ?? this.privacyAcceptedAtMs),
         onboardingCompleted: onboardingCompleted ?? this.onboardingCompleted,
+        autoBargeIn: autoBargeIn ?? this.autoBargeIn,
       );
 
   Map<String, Object?> toMap() => <String, Object?>{
@@ -99,6 +103,7 @@ class UserProfilePrefs {
         'privacy_policy_version': privacyPolicyVersion,
         'privacy_accepted_at_ms': privacyAcceptedAtMs,
         'onboarding_completed': onboardingCompleted ? 1 : 0,
+        'auto_barge_in': autoBargeIn ? 1 : 0,
       };
 
   static UserProfilePrefs fromMap(Map<String, Object?> map) {
@@ -111,6 +116,7 @@ class UserProfilePrefs {
       privacyPolicyVersion: (map['privacy_policy_version'] as String?) ?? '',
       privacyAcceptedAtMs: map['privacy_accepted_at_ms'] as int?,
       onboardingCompleted: ((map['onboarding_completed'] as int?) ?? 0) == 1,
+      autoBargeIn: ((map['auto_barge_in'] as int?) ?? 0) == 1,
     );
   }
 }
@@ -122,7 +128,7 @@ class FameDatabase {
 
   static final FameDatabase instance = FameDatabase._();
 
-  static const int _schemaVersion = 3;
+  static const int _schemaVersion = 4;
   static const String _dbName = 'fame_local.db';
 
   Database? _db;
@@ -144,7 +150,8 @@ class FameDatabase {
         privacy_accepted INTEGER NOT NULL DEFAULT 0,
         privacy_policy_version TEXT NOT NULL DEFAULT '',
         privacy_accepted_at_ms INTEGER,
-        onboarding_completed INTEGER NOT NULL DEFAULT 0
+        onboarding_completed INTEGER NOT NULL DEFAULT 0,
+        auto_barge_in INTEGER NOT NULL DEFAULT 0
       )
     ''');
     await db.execute('''
@@ -210,6 +217,15 @@ class FameDatabase {
         if (oldVersion < 3) {
           await _quarantineLegacyTables(db);
           await _createAccountTables(db);
+        }
+        if (oldVersion < 4) {
+          final cols = await db.rawQuery('PRAGMA table_info(user_profile)');
+          final hasAutoBargeIn = cols.any((c) => c['name'] == 'auto_barge_in');
+          if (!hasAutoBargeIn) {
+            await db.execute(
+              'ALTER TABLE user_profile ADD COLUMN auto_barge_in INTEGER NOT NULL DEFAULT 0',
+            );
+          }
         }
       },
     );

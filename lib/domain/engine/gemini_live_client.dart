@@ -240,6 +240,7 @@ class GeminiLiveProxyClient {
     String? directByokApiKey,
     String? resumeHandle,
     bool resetResumption = false,
+    bool allowBargeIn = false,
     Duration handshakeTimeout = const Duration(seconds: 12),
   }) async {
     await disconnect();
@@ -315,6 +316,12 @@ class GeminiLiveProxyClient {
         'sessionResumption': <String, dynamic>{
           if (activeResumeHandle != null && activeResumeHandle.isNotEmpty)
             'handle': activeResumeHandle,
+        },
+        'realtimeInputConfig': <String, dynamic>{
+          'activityHandling': allowBargeIn
+              ? 'START_OF_ACTIVITY_INTERRUPTS'
+              : 'NO_INTERRUPTION',
+          'turnCoverage': 'TURN_INCLUDES_ONLY_ACTIVITY',
         },
         'contextWindowCompression': <String, dynamic>{
           'slidingWindow': <String, dynamic>{},
@@ -395,6 +402,15 @@ class GeminiLiveProxyClient {
           'data': base64Encode(pcmBytes),
         },
       },
+    }));
+  }
+
+  /// Flushes cached server-side VAD audio when mic pauses/mutes (>1s).
+  void sendAudioStreamEnd() {
+    final ch = _channel;
+    if (ch == null || !isReadyForAudio) return;
+    ch.sink.add(jsonEncode(const <String, dynamic>{
+      'realtimeInput': <String, dynamic>{'audioStreamEnd': true},
     }));
   }
 

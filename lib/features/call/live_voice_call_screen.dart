@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_pcm_sound/flutter_pcm_sound.dart';
@@ -11,6 +13,7 @@ import 'package:record/record.dart';
 
 import '../../core/auth/auth_service.dart';
 import '../../core/config/app_config.dart';
+import '../../core/config/remote_config_service.dart';
 import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
 import '../../domain/engine/gemini_live_client.dart';
@@ -51,12 +54,13 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   final VoiceWaveformFilter _filter = VoiceWaveformFilter();
 
   VoiceCallState _state = VoiceCallState.connecting;
-  ThinkingLevel _thinking = ThinkingLevel.low;
+  ThinkingLevel _thinking = ThinkingLevel.minimal;
   String _activeModel = 'gemini-4-live';
   String? _lockedLanguage;
   bool _muted = false;
   bool _showCaptions = true;
-  bool _autoBargeIn = true;
+  bool _autoBargeIn = false;
+  bool _bargeInPrefsLoaded = false;
   bool _usingByokDirect = false;
   bool _pcmOutputReady = false;
   String _caption = 'Connecting through secure edge proxy...';
@@ -70,6 +74,17 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   int _serverRetryCount = 0;
   Timer? _serverRetryTimer;
   DateTime _playUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _sessionReadyAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _playbackStartedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _micSpeechStartAt = DateTime.fromMillisecondsSinceEpoch(0);
+  String? _byokKeyCache;
+  double _lastMicRms = 0.0;
+  double _noiseFloorRms = 0.04;
+  int _consecutiveSpeechFrames = 0;
+  final ValueNotifier<List<double>> _waveBars =
+      ValueNotifier<List<double>>(List<double>.filled(28, 0.0));
+  final ValueNotifier<double> _waveLevel = ValueNotifier<double>(0.0);
+  bool _turnInProgress = false;
   String _transcript = '';
   static const int _maxTranscriptChars = 12000;
   String _lastSpeaker = '';
@@ -97,16 +112,59 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       _phase += 0.18;
       final raw = _state == VoiceCallState.speaking
           ? _filter.pseudoSpeakingPulse(_phase)
-          : (_state == VoiceCallState.listening && !_muted ? 0.24 : 0.0);
-      setState(() => _filter.pushSample(raw, _state));
+          : (_state == VoiceCallState.listening && !_muted ? _lastMicRms : 0.0);
+      final lvl = _filter.pushSample(raw, _state);
+      _waveLevel.value = lvl;
+      _waveBars.value = _filter.bars;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _startSession(resetResumption: true);
     });
   }
 
+  Future<void> _configureVoiceAudioSession() async {
+    try {
+      final session = await AudioSession.instance;
+      await session.configure(
+        const AudioSessionConfiguration(
+          avAudioSessionCategory: AVAudioSessionCategory.playAndRecord,
+          avAudioSessionCategoryOptions: AVAudioSessionCategoryOptions.allowBluetooth,
+          avAudioSessionMode: AVAudioSessionMode.voiceChat,
+          androidAudioAttributes: AndroidAudioAttributes(
+            contentType: AndroidAudioContentType.speech,
+            flags: AndroidAudioFlags.none,
+            usage: AndroidAudioUsage.voiceCommunication,
+          ),
+          androidAudioFocusGainType: AndroidAudioFocusGainType.gain,
+          androidWillPauseWhenDucked: true,
+        ),
+      );
+      await session.setActive(true);
+    } on Object catch (_) {}
+  }
+
+  ({double rms, double zcr}) _analyzePcm16Frame(Uint8List bytes) {
+    if (bytes.length < 4) return (rms: 0.0, zcr: 0.0);
+    final view = ByteData.sublistView(bytes, 0, bytes.length & ~1);
+    final samples = view.lengthInBytes ~/ 2;
+    var sumSq = 0.0;
+    var crossings = 0;
+    var prev = view.getInt16(0, Endian.little);
+    for (var i = 0; i < samples; i++) {
+      final cur = view.getInt16(i * 2, Endian.little);
+      final norm = cur / 32768.0;
+      sumSq += norm * norm;
+      if ((cur >= 0 && prev < 0) || (cur < 0 && prev >= 0)) crossings++;
+      prev = cur;
+    }
+    final rms = (math.sqrt(sumSq / samples) * 4.0).clamp(0.0, 1.0);
+    final zcr = crossings / samples;
+    return (rms: rms, zcr: zcr);
+  }
+
   Future<void> _initPcmOutput() async {
     if (_pcmOutputReady || _disposed) return;
+    await _configureVoiceAudioSession();
     try {
       await FlutterPcmSound.setup(
         sampleRate: AppConfig.outputSampleRateHz,
@@ -183,7 +241,49 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       _micSub = stream.listen(
         (chunk) {
           if (_muted || !_client.isReadyForAudio) return;
-          if (!_autoBargeIn && DateTime.now().isBefore(_playUntil)) return;
+          final now = DateTime.now();
+          if (now.difference(_sessionReadyAt).inMilliseconds < AppConfig.aecWarmupMs) {
+            return;
+          }
+          final frame = _analyzePcm16Frame(chunk);
+          final rms = frame.rms;
+          // Adaptive noise floor (updates slowly on quiet frames only)
+          if (rms < _noiseFloorRms * 1.8) {
+            _noiseFloorRms = (_noiseFloorRms * 0.94 + rms * 0.06).clamp(0.02, 0.25);
+          }
+          final speechBand = frame.zcr >= 0.02 && frame.zcr <= 0.38;
+          final threshold = math.max(0.14, _noiseFloorRms * 2.8);
+          final likelySpeech = speechBand && rms >= threshold;
+          if (likelySpeech) {
+            _consecutiveSpeechFrames++;
+          } else {
+            _consecutiveSpeechFrames = 0;
+          }
+          _lastMicRms = likelySpeech ? rms : 0.0;
+          final tailUntil = _playUntil.add(
+            const Duration(milliseconds: AppConfig.aecPlaybackGateTailMs),
+          );
+          final playbackActive = now.isBefore(tailUntil);
+          if (playbackActive) {
+            if (!_autoBargeIn) return;
+            final playedMs = now.difference(_playbackStartedAt).inMilliseconds;
+            final initialLockout =
+                now.difference(_sessionReadyAt).inMilliseconds < AppConfig.interruptInitialLockoutMs;
+            if (initialLockout || playedMs < AppConfig.interruptMinPlaybackMs) return;
+            if (rms < 0.22) {
+              _micSpeechStartAt = DateTime.fromMillisecondsSinceEpoch(0);
+              return;
+            }
+            if (_micSpeechStartAt.millisecondsSinceEpoch == 0) {
+              _micSpeechStartAt = now;
+              return;
+            }
+            if (now.difference(_micSpeechStartAt).inMilliseconds < AppConfig.interruptMinSpeechMs) {
+              return;
+            }
+          } else {
+            _micSpeechStartAt = DateTime.fromMillisecondsSinceEpoch(0);
+          }
           _client.sendPcm16kAudio(chunk);
         },
         onError: (Object error) {
@@ -207,6 +307,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     if (current.hasCurrentPrivacyConsent(UserProfilePrefs.currentPrivacyPolicyVersion)) {
       return true;
     }
+    if (!mounted) return false;
     var checked = false;
     final accepted = await showDialog<bool>(
       context: context,
@@ -313,17 +414,14 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       }
       if (event.setupComplete) {
         _serverRetryCount = 0;
+        _sessionReadyAt = DateTime.now();
+        _turnInProgress = false;
         setState(() {
           _state = VoiceCallState.listening;
           _caption =
-              'Connected · Speak naturally in ${widget.character.languages.join(", ")}';
+              'Connected · Speak first in ${widget.character.languages.join(", ")}';
         });
-        _initPcmOutput().then((_) {
-          if (_disposed) return;
-          _client.sendTextUtterance(
-            '(The call just connected. Greet the caller first, briefly.)',
-          );
-        });
+        _initPcmOutput();
         _startMicCapture();
         return;
       }
@@ -340,6 +438,9 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           event.audioPcm24k!.isNotEmpty) {
         final now = DateTime.now();
         final base = _playUntil.isAfter(now) ? _playUntil : now;
+        if (!now.isBefore(_playUntil)) {
+          _playbackStartedAt = now;
+        }
         _playUntil = base.add(
           Duration(microseconds: event.audioPcm24k!.length * 1000000 ~/ 48000),
         );
@@ -374,8 +475,13 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           _caption = event.transcriptText!;
         });
       }
+      if (event.interactionStatus == 'IN_PROGRESS') {
+        _turnInProgress = true;
+      } else if (event.interactionStatus == 'IDLE') {
+        _turnInProgress = false;
+      }
       if (event.turnComplete) {
-        setState(() => _state = VoiceCallState.listening);
+        setState(() => _state = _turnInProgress ? VoiceCallState.thinking : VoiceCallState.listening);
       }
     });
 
@@ -384,7 +490,8 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       try {
         byokKey = await _storage.read(key: _byokStorageKey);
       } on Object catch (_) {}
-      final isByok = byokKey != null && byokKey.trim().isNotEmpty;
+      _byokKeyCache = byokKey?.trim();
+      final isByok = _byokKeyCache != null && _byokKeyCache!.isNotEmpty;
 
       final firebaseIdToken =
           isByok ? null : await AuthService.instance.getIdToken();
@@ -398,6 +505,10 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
               widget.character.id,
             );
         profile = await FameDatabase.instance.getUserProfile(AuthService.instance.requireCurrentUid());
+        if (!_bargeInPrefsLoaded) {
+          _bargeInPrefsLoaded = true;
+          _autoBargeIn = profile.autoBargeIn;
+        }
       } on Object catch (_) {}
 
       final effectiveLanguage = _lockedLanguage;
@@ -416,6 +527,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
             firebaseIdToken: token,
             directByokApiKey: byokKey,
             resetResumption: resetResumption,
+            allowBargeIn: _autoBargeIn,
           );
           break;
         } on Object catch (error) {
@@ -446,6 +558,28 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
         _caption =
             'Could not connect (${GeminiLiveProxyClient.sanitizeErrorMessage(e)}).';
       });
+    }
+  }
+
+  Future<void> _toggleAutoBargeIn() async {
+    final next = !_autoBargeIn;
+    setState(() {
+      _autoBargeIn = next;
+      _bargeInPrefsLoaded = true;
+    });
+    try {
+      final uid = AuthService.instance.requireCurrentUid();
+      final current = await FameDatabase.instance.getUserProfile(uid);
+      await FameDatabase.instance.saveUserProfile(
+        uid,
+        current.copyWith(autoBargeIn: next),
+      );
+    } on Object catch (_) {}
+    if (mounted &&
+        (_state == VoiceCallState.listening ||
+            _state == VoiceCallState.speaking ||
+            _state == VoiceCallState.thinking)) {
+      await _startSession(resetResumption: true);
     }
   }
 
@@ -480,8 +614,43 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
 
   Future<String?> _fetchSummary() async {
     var text = _transcript.trim();
-    if (text.isEmpty || _usingByokDirect) return null;
+    if (text.isEmpty) return null;
     if (text.length > 3000) text = text.substring(text.length - 3000);
+    if (_usingByokDirect) {
+      final key = _byokKeyCache;
+      if (key == null || key.isEmpty) return null;
+      try {
+        final uri = Uri.parse(
+          'https://generativelanguage.googleapis.com/v1beta/models/${ModelRouter.summaryModel}:generateContent?key=${Uri.encodeQueryComponent(key)}',
+        );
+        final res = await http
+            .post(
+              uri,
+              headers: const <String, String>{'Content-Type': 'application/json'},
+              body: jsonEncode(<String, dynamic>{
+                'contents': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'parts': <Map<String, String>>[
+                      <String, String>{
+                        'text': 'Summarize this call snippet into ONE warm, factual sentence under 160 chars.\n\n$text',
+                      },
+                    ],
+                  },
+                ],
+                'generationConfig': <String, dynamic>{'maxOutputTokens': 120},
+              }),
+            )
+            .timeout(const Duration(seconds: 4));
+        if (res.statusCode != 200) return null;
+        final body = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+        final candidates = body['candidates'] as List<dynamic>?;
+        final content = (candidates?.first as Map<String, dynamic>?)?['content'] as Map<String, dynamic>?;
+        final parts = content?['parts'] as List<dynamic>?;
+        return (parts?.first as Map<String, dynamic>?)?['text'] as String?;
+      } on Object catch (_) {
+        return null;
+      }
+    }
     try {
       final token = await AuthService.instance.getIdToken();
       final res = await http
@@ -532,7 +701,44 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     } on Object catch (_) {}
   }
 
+  Future<void> _endCall() async {
+    if (_ending) return;
+    _ending = true;
+    _serverRetryTimer?.cancel();
+    _serverRetryTimer = null;
+    HapticFeedback.mediumImpact();
+    if (mounted) {
+      setState(() {
+        _caption = 'Ending call...';
+        _state = VoiceCallState.idle;
+      });
+    }
+    await _stopMicCapture();
+    await _sub?.cancel();
+    _sub = null;
+    try {
+      await _client.disconnect();
+    } on Object catch (_) {}
+    if (_pcmOutputReady) {
+      _pcmOutputReady = false;
+      try {
+        await FlutterPcmSound.release();
+      } on Object catch (_) {}
+    }
+    if (mounted) setState(() => _caption = 'Saving call memory...');
+    await _persistCallSummaryIfNeeded();
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
   void _failoverModel() {
+    if (!RemoteConfigService.instance.current.autoFailover) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Model failover is currently disabled by remote config.')),
+      );
+      return;
+    }
     final next = ModelRouter.nextFailoverModel(_activeModel);
     if (next == null) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -563,6 +769,8 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       _pcmOutputReady = false;
       FlutterPcmSound.release().catchError((Object _) {});
     }
+    _waveBars.dispose();
+    _waveLevel.dispose();
     _client.dispose();
     super.dispose();
   }
@@ -586,7 +794,12 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       VoiceCallState.idle => 'Idle',
     };
 
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _endCall();
+      },
+      child: Scaffold(
       body: Stack(
         fit: StackFit.expand,
         children: [
@@ -595,6 +808,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
               imageFilter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
               child: Image.asset(
                 widget.character.portraitAsset,
+                cacheWidth: 256,
                 fit: BoxFit.cover,
               ),
             ),
@@ -631,24 +845,31 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                   const Spacer(),
                   GestureDetector(
                     onTap: _tapInterrupt,
-                    child: Container(
-                    width: 148,
-                    height: 148,
-                    padding: const EdgeInsets.all(5),
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: accent.withValues(alpha: 0.4 + _filter.level * 0.6),
-                        width: 3.5,
+                    child: RepaintBoundary(
+                      child: ValueListenableBuilder<double>(
+                        valueListenable: _waveLevel,
+                        builder: (_, level, child) => Container(
+                          width: 148,
+                          height: 148,
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: accent.withValues(alpha: 0.4 + level * 0.6),
+                              width: 3.5,
+                            ),
+                          ),
+                          child: child,
+                        ),
+                        child: ClipOval(
+                          child: Image.asset(
+                            widget.character.portraitAsset,
+                            cacheWidth: 320,
+                            fit: BoxFit.cover,
+                          ),
+                        ),
                       ),
                     ),
-                    child: ClipOval(
-                      child: Image.asset(
-                        widget.character.portraitAsset,
-                        fit: BoxFit.cover,
-                      ),
-                    ),
-                  ),
                   ),
                   const SizedBox(height: 16),
                   Text(
@@ -672,21 +893,26 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                     ),
                   ],
                   const SizedBox(height: 18),
-                  SizedBox(
-                    height: 42,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: _filter.bars.map((v) {
-                        return Container(
-                          width: 4,
-                          height: 6 + v * 34,
-                          margin: const EdgeInsets.symmetric(horizontal: 2),
-                          decoration: BoxDecoration(
-                            color: accent,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                        );
-                      }).toList(),
+                  RepaintBoundary(
+                    child: SizedBox(
+                      height: 42,
+                      child: ValueListenableBuilder<List<double>>(
+                        valueListenable: _waveBars,
+                        builder: (_, bars, __) => Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: bars.map((v) {
+                            return Container(
+                              width: 4,
+                              height: 6 + v * 34,
+                              margin: const EdgeInsets.symmetric(horizontal: 2),
+                              decoration: BoxDecoration(
+                                color: accent,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ),
                     ),
                   ),
                   if (_showCaptions) ...[
@@ -742,8 +968,8 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                         },
                       ),
                       ActionChip(
-                        label: Text(_autoBargeIn ? 'Auto Barge-In' : 'Tap Interrupt'),
-                        onPressed: () => setState(() => _autoBargeIn = !_autoBargeIn),
+                        label: Text(_autoBargeIn ? 'Barge-In: On' : 'Noise Shield'),
+                        onPressed: () => _toggleAutoBargeIn(),
                       ),
                       ActionChip(
                         label: const Text('Switch Model'),
@@ -760,38 +986,17 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                       _circleBtn(
                         icon: _muted ? Icons.mic_off_rounded : Icons.mic_rounded,
                         color: _muted ? FameTheme.danger : FameTheme.surfaceAlt,
-                        onTap: () => setState(() => _muted = !_muted),
+                        onTap: () {
+                          final nextMuted = !_muted;
+                          setState(() => _muted = nextMuted);
+                          if (nextMuted) _client.sendAudioStreamEnd();
+                        },
                       ),
                       _circleBtn(
                         icon: Icons.call_end_rounded,
                         color: FameTheme.danger,
                         size: 64,
-                        onTap: () async {
-                          if (_ending) return;
-                          _ending = true;
-                          _serverRetryTimer?.cancel();
-                          _serverRetryTimer = null;
-                          HapticFeedback.mediumImpact();
-                          setState(() {
-                            _caption = 'Ending call...';
-                            _state = VoiceCallState.idle;
-                          });
-                          await _stopMicCapture();
-                          await _sub?.cancel();
-                          _sub = null;
-                          try {
-                            await _client.disconnect();
-                          } on Object catch (_) {}
-                          if (_pcmOutputReady) {
-                            _pcmOutputReady = false;
-                            try { await FlutterPcmSound.release(); } on Object catch (_) {}
-                          }
-                          if (mounted) setState(() => _caption = 'Saving call memory...');
-                          await _persistCallSummaryIfNeeded();
-                          if (context.mounted) {
-                            Navigator.of(context).pop();
-                          }
-                        },
+                        onTap: _endCall,
                       ),
                       _circleBtn(
                         icon: _showCaptions
@@ -807,6 +1012,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import '../../core/auth/auth_service.dart';
 import '../../core/config/app_config.dart';
+import '../../core/config/remote_config_service.dart';
 import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
 import '../history/call_history_screen.dart';
@@ -163,7 +164,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             TextField(controller: emailController, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: 'Email')),
-            TextField(controller: passwordController, obscureText: true, decoration: const InputDecoration(labelText: 'Password')),
+            TextField(controller: passwordController, obscureText: true, decoration: const InputDecoration(labelText: 'Password', helperText: '8+ chars, uppercase, lowercase & number')),
           ],
         ),
         actions: [
@@ -267,6 +268,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ),
           ),
+          if (RemoteConfigService.instance.current.enableByok) ...[
           const SizedBox(height: 12),
           Card(
             child: Padding(
@@ -323,6 +325,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             ),
           ),
+          ],
           const SizedBox(height: 12),
           Card(
             child: ListTile(
