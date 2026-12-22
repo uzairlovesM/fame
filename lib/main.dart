@@ -67,7 +67,7 @@ class _OnboardingGateState extends State<_OnboardingGate> {
   Future<void> _check() async {
     bool done = false;
     try {
-      final prefs = await FameDatabase.instance.getUserProfile();
+      final prefs = await FameDatabase.instance.getUserProfile(AuthService.instance.requireCurrentUid());
       done = prefs.onboardingCompleted;
     } on Object catch (_) {
       done = false;

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/auth/auth_service.dart';
 import '../../core/config/remote_config_service.dart';
 import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
@@ -33,8 +34,8 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
 
   Future<void> _loadState() async {
     try {
-      final stored = await FameDatabase.instance.allBonds();
-      final prefs = await FameDatabase.instance.getUserProfile();
+      final stored = await FameDatabase.instance.allBonds(AuthService.instance.requireCurrentUid());
+      final prefs = await FameDatabase.instance.getUserProfile(AuthService.instance.requireCurrentUid());
       final rc = await RemoteConfigService.instance.fetch();
       if (!mounted) return;
       setState(() {
@@ -55,7 +56,11 @@ class _CharacterGalleryScreenState extends State<CharacterGalleryScreen> {
   Future<void> _showCharacterSheet(CharacterProfile character) async {
     List<String> memories = const <String>[];
     try {
-      memories = await FameDatabase.instance.recentMemoriesFor(character.id, limit: 3);
+      memories = await FameDatabase.instance.recentMemoriesFor(
+          AuthService.instance.requireCurrentUid(),
+          character.id,
+          limit: 3,
+        );
     } on Object catch (_) {}
     if (!mounted) return;
 

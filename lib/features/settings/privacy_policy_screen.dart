@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/config/app_config.dart';
 import '../../core/theme/fame_theme.dart';
 
-/// In-app readable Privacy Policy & AI Disclosure matching shipped behavior.
+/// In-app privacy notice aligned with the shipped policy and current behavior.
 class PrivacyPolicyScreen extends StatelessWidget {
   const PrivacyPolicyScreen({super.key});
 
@@ -15,28 +15,32 @@ class PrivacyPolicyScreen extends StatelessWidget {
         padding: const EdgeInsets.all(16),
         children: [
           _section(
-            '1. AI-Generated Voices & Artwork',
-            'All characters in ${AppConfig.appName} use original AI-generated artwork and real-time voice synthesis powered by Google Gemini Live API. They are not real people.',
+            '1. AI-generated voices and artwork',
+            'All characters in ${AppConfig.appName} use original AI-generated artwork and real-time voice synthesis powered by Google Gemini Live. They are not real people.',
           ),
           _section(
-            '2. Proxy Security & Authentication',
-            'Your calls route through Fame\'s Cloudflare Worker proxy using HTTPS/WSS (port 443). Firebase ID tokens are sent in the Authorization header during connection handshake and are never intentionally displayed in the UI.',
+            '2. Accounts and proxy security',
+            'Fame supports Firebase Anonymous (guest), Google, and Email/Password accounts. Guest sessions are authenticated Firebase users. Protected Cloudflare proxy requests require a Firebase ID token in the Authorization header. BYOK calls connect directly to Google using your personal key.',
           ),
           _section(
-            '3. Free-Tier Processing Notice',
-            'On Google AI Studio\'s Free Tier, prompts, transcripts, and audio may be processed by Google to improve its services. Never share passwords, government IDs, or financial details during calls.',
+            '3. Audio and AI processing',
+            'During an active call, microphone audio, prompts, and transcripts are sent to Google Gemini for processing. On Google AI Studio Free Tier, prompts, transcripts, and audio may be processed by Google to improve its services. Do not share passwords, government IDs, or financial credentials.',
           ),
           _section(
-            '4. Microphone Access',
-            'Microphone permission (RECORD_AUDIO) is requested in-context when you start a call and is used strictly while an active call is running.',
+            '4. Microphone access',
+            'Fame requires explicit acceptance of the current privacy notice before a call. Android microphone permission is requested when a call starts. Microphone capture is stopped when the call ends.',
           ),
           _section(
-            '5. Local Data & Deletion',
-            'Your onboarding preferences, bond scores (0–100), and call summaries are stored locally on your device in SQLite (fame_local.db). You can delete individual memories in Call History or wipe all records from Settings at any time.',
+            '5. Local data and account separation',
+            'New profiles, character bond scores, and call summaries are stored in SQLite on this device and scoped to your Firebase UID. They are not synchronized to Firestore in this phase. Existing records from earlier app versions are preserved in a legacy quarantine and are not automatically assigned to any account.',
           ),
           _section(
-            '6. Optional Personal API Key (BYOK)',
-            'If you save a personal Gemini API key in Settings, it is stored encrypted via flutter_secure_storage inside Android Keystore and sent directly to Google\'s Gemini endpoint.',
+            '6. Rate limits and operational logs',
+            'The Cloudflare Worker enforces request-size limits and an isolate-local best-effort rate limiter. The in-memory limiter is not a globally consistent quota across all Worker locations. Operational logs contain event metadata and are designed not to include API keys, Firebase ID tokens, or raw audio.',
+          ),
+          _section(
+            '7. Data deletion and guest accounts',
+            'You can clear the current account\'s call history and bond scores or remove your saved personal API key in Settings. A guest account can be preserved by linking Google or Email before signing out. Credentials already attached to another Firebase account are not merged automatically. Legacy quarantined records are retained separately.',
           ),
         ],
       ),

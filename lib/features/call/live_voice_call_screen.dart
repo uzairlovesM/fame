@@ -17,6 +17,7 @@ import '../../domain/engine/gemini_live_client.dart';
 import '../../domain/engine/model_router.dart';
 import '../../domain/engine/voice_state_machine.dart';
 import '../../domain/models/character_profile.dart';
+import '../settings/privacy_policy_screen.dart';
 
 /// Real-time AI voice call UI wired to GeminiLiveProxyClient, AudioRecorder
 /// (16 kHz PCM capture), FlutterPcmSound (24 kHz PCM playback), FameDatabase
@@ -66,8 +67,11 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   bool _disposed = false;
   bool _dropAudio = false;
   bool _ending = false;
+  int _serverRetryCount = 0;
+  Timer? _serverRetryTimer;
   DateTime _playUntil = DateTime.fromMillisecondsSinceEpoch(0);
-  final StringBuffer _transcript = StringBuffer();
+  String _transcript = '';
+  static const int _maxTranscriptChars = 12000;
   String _lastSpeaker = '';
 
   Timer? _clock;
@@ -96,7 +100,9 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           : (_state == VoiceCallState.listening && !_muted ? 0.24 : 0.0);
       setState(() => _filter.pushSample(raw, _state));
     });
-    _startSession(resetResumption: true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _startSession(resetResumption: true);
+    });
   }
 
   Future<void> _initPcmOutput() async {
@@ -195,7 +201,78 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     }
   }
 
+  Future<bool> _ensurePrivacyConsent() async {
+    final uid = AuthService.instance.requireCurrentUid();
+    final current = await FameDatabase.instance.getUserProfile(uid);
+    if (current.hasCurrentPrivacyConsent(UserProfilePrefs.currentPrivacyPolicyVersion)) {
+      return true;
+    }
+    var checked = false;
+    final accepted = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Privacy consent required'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('Fame uses your microphone only during an active voice call. Audio, prompts and transcripts are sent to Google Gemini for processing. Call summaries and character bonds are stored locally on this device.'),
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).push(
+                  MaterialPageRoute<void>(builder: (_) => const PrivacyPolicyScreen()),
+                ),
+                child: const Text('Read full Privacy Policy'),
+              ),
+              const SizedBox(height: 12),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: checked,
+                onChanged: (value) => setDialogState(() => checked = value ?? false),
+                title: const Text('I have read and agree to the Fame Privacy Policy.'),
+                controlAffinity: ListTileControlAffinity.leading,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dialogContext).pop(false), child: const Text('Not now')),
+            FilledButton(onPressed: checked ? () => Navigator.of(dialogContext).pop(true) : null, child: const Text('Accept and continue')),
+          ],
+        ),
+      ),
+    );
+    if (accepted != true) return false;
+    await FameDatabase.instance.saveUserProfile(
+      uid,
+      current.copyWith(
+        privacyAccepted: true,
+        privacyPolicyVersion: UserProfilePrefs.currentPrivacyPolicyVersion,
+        privacyAcceptedAtMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    return true;
+  }
+
   Future<void> _startSession({bool resetResumption = false}) async {
+    _serverRetryTimer?.cancel();
+    _serverRetryTimer = null;
+    bool consentGranted;
+    try {
+      consentGranted = await _ensurePrivacyConsent();
+    } on Object catch (error) {
+      if (mounted) {
+        setState(() {
+          _state = VoiceCallState.error;
+          _caption = 'Cannot verify privacy consent or account: ${GeminiLiveProxyClient.sanitizeErrorMessage(error)}';
+        });
+      }
+      return;
+    }
+    if (!consentGranted) {
+      if (mounted) Navigator.of(context).maybePop();
+      return;
+    }
     await _stopMicCapture();
     if (!mounted) return;
     setState(() {
@@ -210,13 +287,32 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       if (!mounted) return;
       if (event.errorMessage != null) {
         _stopMicCapture();
+        final safeMessage = GeminiLiveProxyClient.sanitizeErrorMessage(event.errorMessage!);
+        if (safeMessage.contains('429') && _serverRetryCount < 2 && !_ending) {
+          final retry = ++_serverRetryCount;
+          setState(() {
+            _state = VoiceCallState.cooldown429;
+            _caption = 'Rate limited. Retrying safely (${retry}/2)...';
+          });
+          unawaited(_client.disconnect());
+          _serverRetryTimer = Timer(
+            Duration(milliseconds: 600 * (1 << (retry - 1))),
+            () {
+              if (mounted && !_ending) {
+                unawaited(_startSession(resetResumption: true));
+              }
+            },
+          );
+          return;
+        }
         setState(() {
           _state = VoiceCallState.error;
-          _caption = GeminiLiveProxyClient.sanitizeErrorMessage(event.errorMessage!);
+          _caption = safeMessage;
         });
         return;
       }
       if (event.setupComplete) {
+        _serverRetryCount = 0;
         setState(() {
           _state = VoiceCallState.listening;
           _caption =
@@ -233,7 +329,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       }
       if (event.goAwayTimeLeft != null) {
         setState(() {
-          _caption = 'Session renewing soon (${event.goAwayTimeLeft} left)...';
+          _caption = 'Session ending soon (${event.goAwayTimeLeft} left). Reconnect may be required.';
         });
       }
       _addTranscript('Caller', event.inputTranscription);
@@ -265,12 +361,14 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       }
       if (event.inputTranscription != null &&
           event.inputTranscription!.trim().isNotEmpty) {
-        _lastTranscriptSnippet = event.inputTranscription!.trim();
+        final value = event.inputTranscription!.trim();
+        _lastTranscriptSnippet = value.length > 1200 ? value.substring(value.length - 1200) : value;
       }
       if (!_dropAudio &&
           event.transcriptText != null &&
           event.transcriptText!.isNotEmpty) {
-        _lastTranscriptSnippet = event.transcriptText!.trim();
+        final value = event.transcriptText!.trim();
+        _lastTranscriptSnippet = value.length > 1200 ? value.substring(value.length - 1200) : value;
         setState(() {
           _state = VoiceCallState.speaking;
           _caption = event.transcriptText!;
@@ -295,27 +393,47 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
       UserProfilePrefs profile = const UserProfilePrefs();
       try {
         recentMemories =
-            await FameDatabase.instance.recentMemoriesFor(widget.character.id);
-        profile = await FameDatabase.instance.getUserProfile();
+            await FameDatabase.instance.recentMemoriesFor(
+              AuthService.instance.requireCurrentUid(),
+              widget.character.id,
+            );
+        profile = await FameDatabase.instance.getUserProfile(AuthService.instance.requireCurrentUid());
       } on Object catch (_) {}
 
-      final effectiveLanguage = _lockedLanguage ??
-          (profile.preferredLanguage.trim().isNotEmpty
-              ? profile.preferredLanguage
-              : null);
+      final effectiveLanguage = _lockedLanguage;
 
-      await _client.connect(
-        character: widget.character,
-        modelId: _activeModel,
-        thinkingLevel: _thinking,
-        lockedLanguage: effectiveLanguage,
-        callerName: profile.displayName,
-        callVibe: profile.callVibe,
-        recentMemories: recentMemories,
-        firebaseIdToken: firebaseIdToken,
-        directByokApiKey: byokKey,
-        resetResumption: resetResumption,
-      );
+      var token = firebaseIdToken;
+      for (var attempt = 0; attempt < 3; attempt++) {
+        try {
+          await _client.connect(
+            character: widget.character,
+            modelId: _activeModel,
+            thinkingLevel: _thinking,
+            lockedLanguage: effectiveLanguage,
+            callerName: profile.displayName,
+            callVibe: profile.callVibe,
+            recentMemories: recentMemories,
+            firebaseIdToken: token,
+            directByokApiKey: byokKey,
+            resetResumption: resetResumption,
+          );
+          break;
+        } on Object catch (error) {
+          final message = error.toString().toLowerCase();
+          final retryable = message.contains('429') ||
+              message.contains('401') ||
+              message.contains('timed out') ||
+              message.contains('timeout') ||
+              message.contains('socketexception') ||
+              message.contains('connection reset') ||
+              message.contains('connection refused');
+          if (!retryable || attempt == 2) rethrow;
+          if (attempt == 0 && !isByok && message.contains('401')) {
+            token = await AuthService.instance.getIdToken(forceRefresh: true);
+          }
+          await Future<void>.delayed(Duration(milliseconds: 500 * (1 << attempt)));
+        }
+      }
       if (!mounted) return;
       setState(() {
         _usingByokDirect = isByok;
@@ -334,10 +452,15 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   void _addTranscript(String speaker, String? text) {
     if (text == null || text.isEmpty) return;
     if (speaker != _lastSpeaker) {
-      _transcript.write('\n$speaker: ');
+      _transcript += '\n$speaker: ';
       _lastSpeaker = speaker;
     }
-    _transcript.write(text);
+    _transcript += text;
+    if (_transcript.length > _maxTranscriptChars) {
+      final excess = _transcript.length - _maxTranscriptChars;
+      final nextLine = _transcript.indexOf('\n', excess);
+      _transcript = _transcript.substring(nextLine >= 0 ? nextLine + 1 : excess);
+    }
   }
 
   void _tapInterrupt() {
@@ -356,12 +479,11 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   }
 
   Future<String?> _fetchSummary() async {
-    var text = _transcript.toString().trim();
+    var text = _transcript.trim();
     if (text.isEmpty || _usingByokDirect) return null;
     if (text.length > 3000) text = text.substring(text.length - 3000);
     try {
       final token = await AuthService.instance.getIdToken();
-      if (token == null) return null;
       final res = await http
           .post(
             Uri.parse(AppConfig.proxySummarizeUrl),
@@ -392,6 +514,7 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
     final bondDelta = (_elapsedSec ~/ 60 + 1).clamp(1, 5);
     try {
       await FameDatabase.instance.insertCall(
+        AuthService.instance.requireCurrentUid(),
         CallHistoryRecord(
           characterId: widget.character.id,
           modelId: _activeModel,
@@ -400,13 +523,24 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
           createdAtMs: DateTime.now().millisecondsSinceEpoch,
         ),
       );
-      await FameDatabase.instance.updateBond(widget.character.id, bondDelta);
+      await FameDatabase.instance.updateBond(
+        AuthService.instance.requireCurrentUid(),
+        widget.character.id,
+        bondDelta,
+        initialScore: widget.character.relationshipBond,
+      );
     } on Object catch (_) {}
   }
 
   void _failoverModel() {
-    HapticFeedback.lightImpact();
     final next = ModelRouter.nextFailoverModel(_activeModel);
+    if (next == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No other verified Live model is configured.')),
+      );
+      return;
+    }
+    HapticFeedback.lightImpact();
     setState(() => _activeModel = next);
     _startSession(resetResumption: true);
   }
@@ -414,6 +548,8 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
   @override
   void dispose() {
     _disposed = true;
+    _serverRetryTimer?.cancel();
+    _serverRetryTimer = null;
     _clock?.cancel();
     _waveTimer?.cancel();
     _sub?.cancel();
@@ -611,7 +747,9 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                       ),
                       ActionChip(
                         label: const Text('Switch Model'),
-                        onPressed: _failoverModel,
+                        onPressed: ModelRouter.nextFailoverModel(_activeModel) == null
+                            ? null
+                            : _failoverModel,
                       ),
                     ],
                   ),
@@ -631,8 +769,24 @@ class _LiveVoiceCallScreenState extends State<LiveVoiceCallScreen> {
                         onTap: () async {
                           if (_ending) return;
                           _ending = true;
+                          _serverRetryTimer?.cancel();
+                          _serverRetryTimer = null;
                           HapticFeedback.mediumImpact();
-                          setState(() => _caption = 'Saving call memory...');
+                          setState(() {
+                            _caption = 'Ending call...';
+                            _state = VoiceCallState.idle;
+                          });
+                          await _stopMicCapture();
+                          await _sub?.cancel();
+                          _sub = null;
+                          try {
+                            await _client.disconnect();
+                          } on Object catch (_) {}
+                          if (_pcmOutputReady) {
+                            _pcmOutputReady = false;
+                            try { await FlutterPcmSound.release(); } on Object catch (_) {}
+                          }
+                          if (mounted) setState(() => _caption = 'Saving call memory...');
                           await _persistCallSummaryIfNeeded();
                           if (context.mounted) {
                             Navigator.of(context).pop();

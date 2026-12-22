@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
+import '../../core/auth/auth_service.dart';
 import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
+import '../settings/privacy_policy_screen.dart';
 
 /// 3-step post-auth onboarding guided by Exa UX research:
 /// - Clear step progress indicator & Skip option.
@@ -61,11 +63,20 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       preferredLanguage: _selectedLanguage,
       callVibe: _selectedVibe,
       voicePreference: _voicePreference,
-      privacyAccepted: skipped ? true : _privacyAccepted,
+      privacyAccepted: !skipped && _privacyAccepted,
+      privacyPolicyVersion: !skipped && _privacyAccepted
+          ? UserProfilePrefs.currentPrivacyPolicyVersion
+          : '',
+      privacyAcceptedAtMs: !skipped && _privacyAccepted
+          ? DateTime.now().millisecondsSinceEpoch
+          : null,
       onboardingCompleted: true,
     );
     try {
-      await FameDatabase.instance.saveUserProfile(prefs);
+      await FameDatabase.instance.saveUserProfile(
+        AuthService.instance.requireCurrentUid(),
+        prefs,
+      );
     } on Object catch (_) {}
     if (!mounted) return;
     widget.onCompleted();
@@ -337,15 +348,24 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         _infoRow(
           Icons.storage_rounded,
           'Local memories you control',
-          'Call summaries and bond scores are stored in SQLite on your device. You can delete them anytime in Settings.',
+          'New call summaries and bond scores are stored locally under your Firebase account. Older records remain quarantined and are not assigned to a new account.',
         ),
         const SizedBox(height: 12),
         _infoRow(
           Icons.shield_outlined,
           'Free-Tier AI notice',
-          'Prompts and audio may be processed by Google on Free Tier. Never share passwords, IDs, or banking info.',
+          'Audio, prompts, and transcripts are sent to Google Gemini during calls. On the Free Tier, Google may process them to improve its services. Never share passwords, IDs, or banking info.',
         ),
         const SizedBox(height: 18),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const PrivacyPolicyScreen()),
+            ),
+            child: const Text('Read the full Privacy Policy'),
+          ),
+        ),
         CheckboxListTile(
           value: _privacyAccepted,
           onChanged: (v) => setState(() => _privacyAccepted = v ?? false),
@@ -354,7 +374,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           tileColor: FameTheme.surface,
           title: const Text(
-            'I understand these voices are AI-generated and agree to continue.',
+            'I have read and agree to the current Fame Privacy Policy.',
             style: TextStyle(fontSize: 13),
           ),
         ),

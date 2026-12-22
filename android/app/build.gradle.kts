@@ -53,13 +53,37 @@ android {
 
     buildTypes {
         release {
-            signingConfig = if (keystorePropertiesFile.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (keystorePropertiesFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
             }
         }
     }
+}
+
+val verifyReleaseConfiguration = tasks.register("verifyReleaseConfiguration") {
+    group = "verification"
+    description = "Ensures release builds have Firebase Android config and a private release signing key."
+    doLast {
+        if (!googleServicesFile.exists()) {
+            throw GradleException("Release blocked: add android/app/google-services.json for Firebase project matching Worker FIREBASE_PROJECT_ID.")
+        }
+        if (!keystorePropertiesFile.exists()) {
+            throw GradleException("Release blocked: provide android/key.properties and the matching private upload keystore outside source control.")
+        }
+        val storePath = keystoreProperties.getProperty("storeFile")
+        if (storePath.isNullOrBlank() || !file(storePath).exists()) {
+            throw GradleException("Release blocked: key.properties storeFile is missing or does not exist.")
+        }
+        listOf("keyAlias", "keyPassword", "storePassword").forEach { key ->
+            if (keystoreProperties.getProperty(key).isNullOrBlank()) {
+                throw GradleException("Release blocked: key.properties is missing $key.")
+            }
+        }
+    }
+}
+
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    dependsOn(verifyReleaseConfiguration)
 }
 
 kotlin {

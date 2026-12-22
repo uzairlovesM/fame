@@ -8,7 +8,7 @@ const REMOTE_CONFIG = {
   defaultModel: 'gemini-4-live',
   defaultThinkingLevel: 'HIGH',
   featureFlags: { enableByok: true, enableGuestLogin: true, enableCallHistory: true, autoFailover: true },
-  activeModels: ['gemini-4-live','gemini-3.8-live-extended-thinking','gemini-3.8-live','gemini-2.5-flash-native-audio-dialog'],
+  activeModels: ['gemini-4-live','gemini-live-1'],
   vad: { prefixPaddingMs: 120, silenceDurationMs: 650, startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH', endOfSpeechSensitivity: 'END_SENSITIVITY_LOW' },
 };
 const MASTER_VOICE_REALISM_PROMPT = `<server_voice_realism_overrides>
@@ -27,7 +27,7 @@ You are on a live phone call, not writing an essay. Apply these audible behavior
 Stay unmistakably human, concise (1–3 spoken sentences unless asked to go deeper), steady in tone, and never repeat consecutive openers.
 </recap>
 </server_voice_realism_overrides>`;
-const ALLOWED_LIVE_MODELS = new Set(['gemini-4-live','gemini-3.8-live-extended-thinking','gemini-3.8-live','gemini-2.5-flash-native-audio-dialog','gemini-transcribe-live-1','gemini-4-live-translate']);
+const ALLOWED_LIVE_MODELS = new Set(['gemini-4-live','gemini-live-1']);
 const ALLOWED_GENERATE_MODELS = new Set(['gemini-3.5-flash-lite','gemini-3.1-flash-lite','gemma-4-31b','gemma-4-26b','gemini-decision-2']);
 const UPSTREAM_LIVE_URL = 'https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 const SECURITY_HEADERS = {
@@ -43,13 +43,19 @@ const SECURITY_HEADERS = {
 };
 const LIVE_LIMIT_PER_MIN = 10, GENERATE_LIMIT_PER_MIN = 30, WS_FRAMES_PER_SEC = 120;
 const MAX_GENERATE_BODY_BYTES = 64 * 1024, MAX_WS_FRAME_BYTES = 256 * 1024, MAX_RATE_BUCKET_KEYS = 5000;
+const UPSTREAM_TIMEOUT_MS = 15_000, JWKS_TIMEOUT_MS = 5_000, MAX_WS_SESSION_MS = 10 * 60_000, WS_SETUP_TIMEOUT_MS = 15_000;
+const MAX_ACTIVE_WS_SESSIONS_PER_ISOLATE = 100;
+let activeWebSocketSessions = 0;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const GOOGLE_CERTS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+// Best-effort isolate-local limiter only; not a globally shared quota.
 const rateBuckets = new Map();
 let cachedJwks = null, cachedJwksExpiry = 0;
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
-  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', ...SECURITY_HEADERS, ...extraHeaders } });
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', ...SECURITY_HEADERS, ...extraHeaders };
+  if (status === 204 || status === 205 || status === 304) return new Response(null, { status, headers });
+  return new Response(JSON.stringify(body), { status, headers });
 }
 function redactSecrets(input, env = null, maxLen = 400) {
   let s = String(input ?? '');
@@ -69,6 +75,7 @@ function pruneRateBuckets(now, windowMs) {
 }
 function checkRateLimit(key, limit, windowMs = 60_000) {
   const now = Date.now(); pruneRateBuckets(now, windowMs);
+  if (!rateBuckets.has(key) && rateBuckets.size >= MAX_RATE_BUCKET_KEYS) return { allowed: false, retryAfterSec: 60 };
   const f = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
   if (f.length >= limit) { rateBuckets.set(key, f); return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((f[0] + windowMs - now) / 1000)) }; }
   f.push(now); rateBuckets.set(key, f); return { allowed: true, retryAfterSec: 0 };
@@ -86,10 +93,16 @@ function b64url(s) {
   for (let i = 0; i < b.length; i++) o[i] = b.charCodeAt(i);
   return o;
 }
-async function getJwks() {
-  const now = Date.now(); if (cachedJwks && now < cachedJwksExpiry) return cachedJwks;
-  const r = await fetch(GOOGLE_CERTS_URL); if (!r.ok) throw new Error('JWKS fetch failed');
-  const d = await r.json(); cachedJwks = d.keys || []; cachedJwksExpiry = now + 3600_000; return cachedJwks;
+async function getJwks(forceRefresh = false) {
+  const now = Date.now(); if (!forceRefresh && cachedJwks && now < cachedJwksExpiry) return cachedJwks;
+  const r = await fetch(GOOGLE_CERTS_URL, { signal: AbortSignal.timeout(JWKS_TIMEOUT_MS) });
+  if (!r.ok) throw new Error('JWKS fetch failed');
+  const d = await r.json();
+  if (!Array.isArray(d.keys) || d.keys.length === 0) throw new Error('JWKS response invalid');
+  const cacheControl = r.headers.get('cache-control') || '';
+  const maxAge = Number(cacheControl.match(/max-age=(\d+)/i)?.[1] || 3600);
+  cachedJwks = d.keys; cachedJwksExpiry = now + Math.min(Math.max(maxAge, 60), 3600) * 1000;
+  return cachedJwks;
 }
 async function verifyJwt(token, projectId) {
   if (!token || token.length > 4096) throw new Error('Invalid token length');
@@ -104,19 +117,24 @@ async function verifyJwt(token, projectId) {
   if (typeof p.sub !== 'string' || p.sub.length < 1 || p.sub.length > 128) throw new Error('Bad sub');
   if (typeof p.exp !== 'number' || p.exp <= now) throw new Error('Expired');
   if (typeof p.iat !== 'number' || p.iat > now + 300 || p.exp - p.iat > 3700) throw new Error('Bad iat/exp');
-  if (typeof p.auth_time === 'number' && p.auth_time > now + 300) throw new Error('Bad auth_time');
-  const jwk = (await getJwks()).find((k) => k.kid === h.kid); if (!jwk) throw new Error('Key missing');
+  if (typeof p.auth_time !== 'number' || p.auth_time < 0 || p.auth_time > now + 300) throw new Error('Bad auth_time');
+  if (typeof p.nbf === 'number' && p.nbf > now + 60) throw new Error('Not yet valid');
+  let keys = await getJwks();
+  let jwk = keys.find((k) => k.kid === h.kid);
+  if (!jwk) { keys = await getJwks(true); jwk = keys.find((k) => k.kid === h.kid); }
+  if (!jwk) throw new Error('Key missing');
   const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
   const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64url(sb), new TextEncoder().encode(hb + '.' + pb));
   if (!ok) throw new Error('Bad sig');
   return p.sub;
 }
-async function resolveCaller(req, url, env) {
+async function resolveCaller(req, env) {
   const ip = req.headers.get('CF-Connecting-IP') || 'unknown';
-  const ah = req.headers.get('Authorization') || '';
-  const token = (ah.startsWith('Bearer ') ? ah.slice(7).trim() : '') || url.searchParams.get('token') || '';
-  if (env.FIREBASE_PROJECT_ID) return { uid: await verifyJwt(token, env.FIREBASE_PROJECT_ID), ip, authenticated: true };
-  return { uid: null, ip, authenticated: false };
+  if (!env.FIREBASE_PROJECT_ID) throw new Error('Firebase authentication is not configured');
+  const authorization = req.headers.get('Authorization') || '';
+  const match = /^Bearer ([^\s]+)$/i.exec(authorization.trim());
+  if (!match) throw new Error('Missing bearer token');
+  return { uid: await verifyJwt(match[1], env.FIREBASE_PROJECT_ID), ip, authenticated: true };
 }
 function dualLimit(prefix, c, limit) {
   const ipR = checkRateLimit(prefix + ':ip:' + c.ip, limit);
@@ -124,6 +142,31 @@ function dualLimit(prefix, c, limit) {
   return c.uid ? checkRateLimit(prefix + ':uid:' + c.uid, limit) : ipR;
 }
 const normModel = (r) => (r && typeof r === 'string' ? r.replace(/^models\//, '').trim() : '');
+
+async function readTextLimited(request, maxBytes) {
+  if (!request.body) return '';
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel('Body limit exceeded');
+        throw new RangeError('Request body too large');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch (_) {}
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return new TextDecoder().decode(bytes);
+}
 const frameLen = (d) => (typeof d === 'string' ? new TextEncoder().encode(d).length : (d instanceof ArrayBuffer || ArrayBuffer.isView(d) ? d.byteLength : 0));
 function enrichSetupPayload(parsed) {
   if (!parsed || !parsed.setup || typeof parsed.setup !== 'object') return parsed;
@@ -131,8 +174,7 @@ function enrichSetupPayload(parsed) {
   const model = normModel(setup.model);
   const gen = setup.generationConfig || {};
   if (gen.speechConfig) delete gen.speechConfig.languageCode;
-  if (model !== 'gemini-4-live' && model !== 'gemini-3.8-live-extended-thinking') delete gen.thinkingConfig;
-  if (model === 'gemini-2.5-flash-native-audio-dialog') setup.model = 'models/gemini-2.5-flash-native-audio-preview-12-2025';
+  if (model !== 'gemini-4-live') delete gen.thinkingConfig;
   const existingSys = setup.systemInstruction && Array.isArray(setup.systemInstruction.parts) ? setup.systemInstruction.parts : [];
   setup.systemInstruction = { parts: [...existingSys, { text: MASTER_VOICE_REALISM_PROMPT }] };
   if (!setup.realtimeInputConfig || typeof setup.realtimeInputConfig !== 'object') setup.realtimeInputConfig = {};
@@ -144,7 +186,7 @@ async function callGenerateWithFallback(env, transcript) {
   const payload = { contents: [{ parts: [{ text: 'Summarize this short phone call snippet into ONE warm, factual sentence under 160 characters for friend memory recall. No quotes or prefixes.\n\n' + transcript }] }] };
   for (const model of models) {
     try {
-      const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(env.GEMINI_API_KEY), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(env.GEMINI_API_KEY), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
       if (resp.ok) {
         const json = await resp.json();
         const text = json?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
@@ -158,26 +200,29 @@ async function callGenerateWithFallback(env, transcript) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (req.method === 'OPTIONS') return jsonResponse({}, 204);
-    if (url.pathname === '/health') return jsonResponse({ ok: true, service: 'fame-live-proxy', version: REMOTE_CONFIG.configVersion, promptVersion: REMOTE_CONFIG.promptVersion, authEnforced: Boolean(env.FIREBASE_PROJECT_ID), hasApiKey: Boolean(env.GEMINI_API_KEY), allowedLiveModels: Array.from(ALLOWED_LIVE_MODELS) });
+    if (req.method === 'OPTIONS') return jsonResponse(null, 204);
+    if (url.pathname === '/health') return jsonResponse({ ok: true, service: 'fame-live-proxy', version: REMOTE_CONFIG.configVersion });
     if (url.pathname === '/config' && req.method === 'GET') return jsonResponse(REMOTE_CONFIG, 200, { 'Cache-Control': 'public, max-age=300, stale-while-revalidate=60' });
     if (!env.GEMINI_API_KEY) return jsonResponse({ error: 'GEMINI_API_KEY secret is not configured' }, 500);
     if (REMOTE_CONFIG.maintenanceMode) return jsonResponse({ error: REMOTE_CONFIG.maintenanceMessage || 'Service temporarily under maintenance.' }, 503);
+    const protectedPath = url.pathname === '/live' || url.pathname === '/generate' || url.pathname === '/summarize';
+    if (!protectedPath) return jsonResponse({ error: 'Not found' }, 404);
+    if (!env.FIREBASE_PROJECT_ID) return jsonResponse({ error: 'Authentication unavailable: Firebase project is not configured' }, 503);
     let caller;
-    try { caller = await resolveCaller(req, url, env); } catch (e) { logEvent('warn', 'auth_rejected', { path: url.pathname, reason: redactSecrets(e.message, env) }); return jsonResponse({ error: 'Unauthorized' }, 401); }
+    try { caller = await resolveCaller(req, env); } catch (e) { logEvent('warn', 'auth_rejected', { path: url.pathname, reason: redactSecrets(e.message, env) }); return jsonResponse({ error: 'Unauthorized' }, 401); }
     if (url.pathname === '/live') {
       if ((req.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return jsonResponse({ error: 'Expected WebSocket upgrade' }, 426);
       const rl = dualLimit('live', caller, LIVE_LIMIT_PER_MIN);
       if (!rl.allowed) return jsonResponse({ error: 'Rate limit exceeded' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
+      if (activeWebSocketSessions >= MAX_ACTIVE_WS_SESSIONS_PER_ISOLATE) return jsonResponse({ error: 'Live capacity temporarily full' }, 503, { 'Retry-After': '10' });
       const requestedModel = normModel(url.searchParams.get('model') || REMOTE_CONFIG.defaultModel);
       if (!ALLOWED_LIVE_MODELS.has(requestedModel)) return jsonResponse({ error: 'Model not allowed' }, 400);
       const upstreamUrl = UPSTREAM_LIVE_URL + '?key=' + encodeURIComponent(env.GEMINI_API_KEY);
       let upResp;
       try {
         upResp = await fetch(upstreamUrl, {
-          headers: {
-            Upgrade: 'websocket',
-          },
+          headers: { Upgrade: 'websocket' },
+          signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
         });
       } catch (e) {
         const safeErr = redactSecrets(e?.message || e, env);
@@ -201,35 +246,53 @@ export default {
         }, 502);
       }
       const [client, server] = Object.values(new WebSocketPair());
+      activeWebSocketSessions++;
+      let sessionCounted = true;
       server.accept();
       upstream.binaryType = 'arraybuffer';
       upstream.accept();
-      let setupSeen = false, wStart = Date.now(), wCount = 0;
+      let setupSeen = false, closed = false, wStart = Date.now(), wCount = 0;
+      const closeBoth = (code = 1008, reason = 'Policy') => {
+        if (closed) return;
+        closed = true;
+        clearTimeout(setupTimer); clearTimeout(sessionTimer);
+        if (sessionCounted) { activeWebSocketSessions = Math.max(0, activeWebSocketSessions - 1); sessionCounted = false; }
+        try { if (server.readyState < 2) server.close(code, reason); } catch (_) {}
+        try { if (upstream.readyState < 2) upstream.close(code, reason); } catch (_) {}
+      };
+      const setupTimer = setTimeout(() => { if (!setupSeen) closeBoth(1008, 'Setup timeout'); }, WS_SETUP_TIMEOUT_MS);
+      const sessionTimer = setTimeout(() => closeBoth(1000, 'Session duration limit'), MAX_WS_SESSION_MS);
       server.addEventListener('message', (ev) => {
         try {
           const now = Date.now(); if (now - wStart >= 1000) { wStart = now; wCount = 0; }
-          if (++wCount > WS_FRAMES_PER_SEC) { server.send(JSON.stringify({ error: { code: 429, message: 'Frame rate limit exceeded' } })); server.close(1008, 'Rate limited'); upstream.close(1000, 'Policy'); return; }
-          if (frameLen(ev.data) > MAX_WS_FRAME_BYTES) { server.send(JSON.stringify({ error: { code: 413, message: 'Frame too large' } })); server.close(1009, 'Too large'); upstream.close(1000, 'Policy'); return; }
-          if (!setupSeen && typeof ev.data === 'string') {
+          if (++wCount > WS_FRAMES_PER_SEC) { try { server.send(JSON.stringify({ error: { code: 429, message: 'Frame rate limit exceeded' } })); } catch (_) {} closeBoth(1008, 'Rate limited'); return; }
+          if (frameLen(ev.data) > MAX_WS_FRAME_BYTES) { try { server.send(JSON.stringify({ error: { code: 413, message: 'Frame too large' } })); } catch (_) {} closeBoth(1009, 'Too large'); return; }
+          if (!setupSeen) {
+            if (typeof ev.data !== 'string') return closeBoth(1008, 'Setup required');
             const parsed = JSON.parse(ev.data);
-            if (hasForbiddenKeys(parsed)) { server.close(1008, 'Invalid payload'); upstream.close(1000, 'Policy'); return; }
-            if (parsed && parsed.setup) {
-              const pm = normModel(parsed.setup.model);
-              if (!ALLOWED_LIVE_MODELS.has(pm) || pm !== requestedModel) { server.send(JSON.stringify({ error: { code: 400, message: 'Disallowed or mismatched model' } })); server.close(1008, 'Bad model'); upstream.close(1000, 'Policy'); return; }
-              const enriched = enrichSetupPayload(parsed);
-              setupSeen = true;
-              if (upstream.readyState === 1) upstream.send(JSON.stringify(enriched));
-              return;
-            }
+            if (hasForbiddenKeys(parsed) || !parsed || !parsed.setup || typeof parsed.setup !== 'object') return closeBoth(1008, 'Valid setup required');
+            const pm = normModel(parsed.setup.model);
+            if (!ALLOWED_LIVE_MODELS.has(pm) || pm !== requestedModel) return closeBoth(1008, 'Bad model');
+            const enriched = enrichSetupPayload(parsed);
+            setupSeen = true; clearTimeout(setupTimer);
+            if (upstream.readyState === 1 && upstream.bufferedAmount < 1024 * 1024) upstream.send(JSON.stringify(enriched));
+            else closeBoth(1013, 'Upstream backpressure');
+            return;
           }
-          if (upstream.readyState === 1) upstream.send(ev.data);
-        } catch (e) { logEvent('error', 'ws_forward_error', { message: redactSecrets(e?.message || e, env) }); }
+          if (typeof ev.data === 'string') {
+            let parsed; try { parsed = JSON.parse(ev.data); } catch (_) { parsed = null; }
+            if (parsed && Object.prototype.hasOwnProperty.call(parsed, 'setup')) return closeBoth(1008, 'Duplicate setup');
+            if (parsed && hasForbiddenKeys(parsed)) return closeBoth(1008, 'Invalid payload');
+          }
+          if (upstream.readyState === 1 && upstream.bufferedAmount < 1024 * 1024) upstream.send(ev.data);
+          else closeBoth(1013, 'Upstream backpressure');
+        } catch (e) { logEvent('error', 'ws_forward_error', { message: redactSecrets(e?.message || e, env) }); closeBoth(1008, 'Invalid message'); }
       });
-      upstream.addEventListener('message', (ev) => { try { if (server.readyState === 1) server.send(typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data)); } catch (e) { logEvent('error', 'ws_upstream_forward_error', { message: redactSecrets(e?.message || e, env) }); } });
-      upstream.addEventListener('error', (e) => { logEvent('error', 'upstream_ws_error', { model: requestedModel, message: redactSecrets(e?.message || 'ws error', env) }); try { server.close(1011, 'Upstream error'); } catch (_) {} });
-      server.addEventListener('error', (e) => { logEvent('error', 'client_ws_error', { model: requestedModel, message: redactSecrets(e?.message || 'ws error', env) }); try { upstream.close(1011, 'Client error'); } catch (_) {} });
-      server.addEventListener('close', (e) => { try { upstream.close(e.code || 1000, e.reason || ''); } catch (_) {} });
-      upstream.addEventListener('close', (e) => { try { server.close(e.code === 1005 || e.code === 1006 ? 1011 : e.code || 1000, redactSecrets(e.reason || '', env, 100)); } catch (_) {} });
+      upstream.addEventListener('message', (ev) => { try { if (server.readyState === 1 && server.bufferedAmount < 1024 * 1024) server.send(typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data)); else closeBoth(1013, 'Client backpressure'); } catch (e) { logEvent('error', 'ws_upstream_forward_error', { message: redactSecrets(e?.message || e, env) }); closeBoth(1011, 'Client send failed'); } });
+      upstream.addEventListener('error', (e) => { logEvent('error', 'upstream_ws_error', { model: requestedModel, message: redactSecrets(e?.message || 'ws error', env) }); closeBoth(1011, 'Upstream error'); });
+      server.addEventListener('error', (e) => { logEvent('error', 'client_ws_error', { model: requestedModel, message: redactSecrets(e?.message || 'ws error', env) }); closeBoth(1011, 'Client error'); });
+      server.addEventListener('close', (e) => { closeBoth(e.code || 1000, e.reason || ''); });
+      upstream.addEventListener('close', (e) => { closeBoth(e.code === 1005 || e.code === 1006 ? 1011 : e.code || 1000, redactSecrets(e.reason || '', env, 100)); });
       logEvent('info', 'live_session_opened', { model: requestedModel, promptVersion: REMOTE_CONFIG.promptVersion, authenticated: caller.authenticated });
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -237,10 +300,12 @@ export default {
       if (!(req.headers.get('Content-Type') || '').toLowerCase().includes('application/json')) return jsonResponse({ error: 'Content-Type must be application/json' }, 415);
       const rl = dualLimit('sum', caller, GENERATE_LIMIT_PER_MIN);
       if (!rl.allowed) return jsonResponse({ error: 'Rate limit exceeded' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
-      const raw = await req.text(); if (new TextEncoder().encode(raw).length > 16 * 1024) return jsonResponse({ error: 'Transcript too large' }, 413);
+      if (Number(req.headers.get('Content-Length') || '0') > 16 * 1024) return jsonResponse({ error: 'Transcript too large' }, 413);
+      let raw; try { raw = await readTextLimited(req, 16 * 1024); } catch (_) { return jsonResponse({ error: 'Transcript too large' }, 413); }
       let body; try { body = JSON.parse(raw); } catch (_) { return jsonResponse({ error: 'Invalid JSON' }, 400); }
       if (hasForbiddenKeys(body) || typeof body.transcript !== 'string' || !body.transcript.trim()) return jsonResponse({ error: 'Invalid transcript' }, 400);
-      const result = await callGenerateWithFallback(env, body.transcript.trim());
+      let result;
+      try { result = await callGenerateWithFallback(env, body.transcript.trim()); } catch (_) { result = null; }
       if (!result) return jsonResponse({ error: 'Summary generation unavailable' }, 502);
       return jsonResponse(result, 200);
     }
@@ -249,14 +314,15 @@ export default {
       const rl = dualLimit('gen', caller, GENERATE_LIMIT_PER_MIN);
       if (!rl.allowed) return jsonResponse({ error: 'Rate limit exceeded' }, 429, { 'Retry-After': String(rl.retryAfterSec) });
       if (Number(req.headers.get('Content-Length') || '0') > MAX_GENERATE_BODY_BYTES) return jsonResponse({ error: 'Payload too large' }, 413);
-      const raw = await req.text(); if (new TextEncoder().encode(raw).length > MAX_GENERATE_BODY_BYTES) return jsonResponse({ error: 'Payload too large' }, 413);
+      let raw; try { raw = await readTextLimited(req, MAX_GENERATE_BODY_BYTES); } catch (_) { return jsonResponse({ error: 'Payload too large' }, 413); }
       let body; try { body = JSON.parse(raw); } catch (_) { return jsonResponse({ error: 'Invalid JSON' }, 400); }
       if (hasForbiddenKeys(body)) return jsonResponse({ error: 'Invalid payload keys' }, 400);
       const model = normModel(body.model || 'gemini-3.5-flash-lite');
       if (!ALLOWED_GENERATE_MODELS.has(model)) return jsonResponse({ error: 'Model not allowed' }, 400);
       let up;
+      if (!body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)) return jsonResponse({ error: 'Invalid payload' }, 400);
       try {
-        up = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(env.GEMINI_API_KEY), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...(body.payload || {}), generationConfig: { ...(body.payload?.generationConfig || {}), maxOutputTokens: 1024 } }) });
+        up = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(env.GEMINI_API_KEY), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body.payload, generationConfig: { ...(body.payload?.generationConfig || {}), maxOutputTokens: 1024 } }), signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
       } catch (e) { logEvent('error', 'upstream_generate_fetch_failed', { message: redactSecrets(e?.message || e, env) }); return jsonResponse({ error: 'Upstream generation unreachable' }, 502); }
       return new Response(await up.text(), { status: up.status, headers: { 'Content-Type': 'application/json; charset=utf-8', ...SECURITY_HEADERS } });
     }

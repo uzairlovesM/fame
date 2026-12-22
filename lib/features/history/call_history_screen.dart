@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/auth/auth_service.dart';
 import '../../core/persistence/fame_database.dart';
 import '../../core/theme/fame_theme.dart';
 import '../../domain/engine/character_roster.dart';
@@ -35,7 +36,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
   Future<void> _load() async {
     List<CallHistoryRecord> rows = const <CallHistoryRecord>[];
     try {
-      rows = await FameDatabase.instance.listCalls(limit: 100);
+      rows = await FameDatabase.instance.listCalls(AuthService.instance.requireCurrentUid(), limit: 100);
     } on Object catch (_) {}
     if (!mounted) return;
     setState(() {
@@ -68,7 +69,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
       ),
     );
     if (ok != true) return;
-    await FameDatabase.instance.deleteCall(id);
+    await FameDatabase.instance.deleteCall(AuthService.instance.requireCurrentUid(), id);
     await _load();
   }
 

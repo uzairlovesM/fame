@@ -4,9 +4,9 @@ import 'package:flutter/material.dart';
 import '../../core/auth/auth_service.dart';
 import '../../core/theme/fame_theme.dart';
 
-/// Cinematic dark auth guard shown after the intro when Firebase is configured.
+/// Cinematic auth guard; protected app content is unavailable until Firebase initializes and a user signs in.
 /// Supports Google Sign-In, Email/Password (strength + reset), and Guest mode.
-class AuthGateScreen extends StatelessWidget {
+class AuthGateScreen extends StatefulWidget {
   const AuthGateScreen({
     super.key,
     required this.child,
@@ -15,18 +15,60 @@ class AuthGateScreen extends StatelessWidget {
   final Widget child;
 
   @override
+  State<AuthGateScreen> createState() => _AuthGateScreenState();
+}
+
+class _AuthGateScreenState extends State<AuthGateScreen> {
+  bool _retrying = false;
+
+  Future<void> _retryFirebase() async {
+    setState(() => _retrying = true);
+    await AuthService.instance.initializeSafely();
+    if (mounted) setState(() => _retrying = false);
+  }
+
+  @override
   Widget build(BuildContext context) {
     if (!AuthService.instance.isAvailable) {
-      return child;
+      return Scaffold(
+        backgroundColor: FameTheme.bg,
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(28),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.lock_outline_rounded, size: 42, color: FameTheme.accentCyan),
+                const SizedBox(height: 16),
+                const Text('Authentication unavailable', style: TextStyle(color: FameTheme.ink, fontSize: 20, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 8),
+                const Text('Fame cannot start a protected session until Firebase Authentication is configured and reachable.', textAlign: TextAlign.center, style: TextStyle(color: FameTheme.muted)),
+                if (AuthService.instance.initializationError != null) ...[
+                  const SizedBox(height: 12),
+                  Text(AuthService.instance.initializationError!, textAlign: TextAlign.center, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(color: FameTheme.muted, fontSize: 10)),
+                ],
+                const SizedBox(height: 18),
+                FilledButton(
+                  onPressed: _retrying ? null : _retryFirebase,
+                  child: _retrying ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Text('Retry Firebase'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
     }
     return StreamBuilder<User?>(
       stream: AuthService.instance.authStateChanges,
       initialData: AuthService.instance.currentUser,
       builder: (context, snapshot) {
-        if (snapshot.data != null) {
-          return child;
+        if (snapshot.hasError) {
+          return const Scaffold(body: Center(child: Text('Authentication state unavailable. Please restart and retry.')));
         }
-        return const _FameSignInView();
+        if (snapshot.connectionState == ConnectionState.waiting && snapshot.data == null) {
+          return const Scaffold(backgroundColor: FameTheme.bg, body: Center(child: CircularProgressIndicator()));
+        }
+        return snapshot.data != null ? widget.child : const _FameSignInView();
       },
     );
   }

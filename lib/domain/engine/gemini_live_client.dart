@@ -113,9 +113,7 @@ class GeminiLiveProxyClient {
   /// or BYOK direct mode.
   static Uri buildWebSocketUri({
     required String modelId,
-    String? firebaseIdToken,
     String? directByokApiKey,
-    bool includeTokenInQuery = false,
   }) {
     final trimmedByok = directByokApiKey?.trim() ?? '';
     if (trimmedByok.isNotEmpty) {
@@ -130,13 +128,7 @@ class GeminiLiveProxyClient {
       );
     }
     final base = ensureExplicitPort(Uri.parse(AppConfig.proxyLiveWsUrl));
-    final params = <String, String>{
-      'model': modelId,
-      if (includeTokenInQuery &&
-          firebaseIdToken != null &&
-          firebaseIdToken.trim().isNotEmpty)
-        'token': firebaseIdToken.trim(),
-    };
+    final params = <String, String>{'model': modelId};
     return base.replace(port: 443, queryParameters: params);
   }
 
@@ -190,13 +182,15 @@ class GeminiLiveProxyClient {
       final modelTurn = content['modelTurn'] as Map<String, dynamic>?;
       final parts = (modelTurn?['parts'] as List<dynamic>?) ?? const [];
 
-      Uint8List? audioBytes;
+      final audioBuilder = BytesBuilder(copy: false);
+      var hasAudio = false;
       String? transcript;
       for (final p in parts) {
         if (p is! Map<String, dynamic>) continue;
         final inline = p['inlineData'] as Map<String, dynamic>?;
         if (inline != null && inline['data'] is String) {
-          audioBytes = base64Decode(inline['data'] as String);
+          audioBuilder.add(base64Decode(inline['data'] as String));
+          hasAudio = true;
         }
         if (p['text'] is String) {
           transcript = (transcript ?? '') + (p['text'] as String);
@@ -205,6 +199,7 @@ class GeminiLiveProxyClient {
 
       final effectiveTranscript =
           (outputTx != null && outputTx.isNotEmpty) ? outputTx : transcript;
+      final audioBytes = hasAudio ? audioBuilder.takeBytes() : null;
 
       return LiveServerEvent(
         audioPcm24k: audioBytes,
@@ -248,7 +243,6 @@ class GeminiLiveProxyClient {
     final wsUri = buildWebSocketUri(
       modelId: modelId,
       directByokApiKey: isByok ? trimmedByok : null,
-      includeTokenInQuery: false,
     );
 
     final headers = <String, dynamic>{
@@ -261,7 +255,13 @@ class GeminiLiveProxyClient {
       headers: headers.isEmpty ? null : headers,
       connectTimeout: handshakeTimeout,
     );
-    await channel.ready.timeout(handshakeTimeout);
+    try {
+      await channel.ready.timeout(handshakeTimeout);
+    } on Object {
+      try { await channel.sink.close(); } on Object catch (_) {}
+      _phase = LiveSessionPhase.error;
+      rethrow;
+    }
     _channel = channel;
 
     final systemText = HumanPromptBuilder.buildForCharacter(
@@ -286,8 +286,7 @@ class GeminiLiveProxyClient {
               },
             },
           },
-          if (modelId == 'gemini-4-live' ||
-              modelId == 'gemini-3.8-live-extended-thinking')
+          if (modelId == 'gemini-4-live')
             'thinkingConfig': <String, dynamic>{
               'thinkingLevel': thinkingLevel.apiValue,
             },
@@ -310,17 +309,28 @@ class GeminiLiveProxyClient {
     };
 
     _phase = LiveSessionPhase.awaitingSetup;
-    channel.sink.add(jsonEncode(setupPayload));
+    try {
+      channel.sink.add(jsonEncode(setupPayload));
+    } on Object {
+      await disconnect();
+      rethrow;
+    }
 
     _subscription = channel.stream.listen(
       _handleMessage,
       onError: (Object error) {
         _phase = LiveSessionPhase.error;
+        final failedChannel = _channel;
+        _channel = null;
+        failedChannel?.sink.close().catchError((Object _) {});
         if (!_events.isClosed) {
+          final fallbackModel = ModelRouter.nextFailoverModel(modelId);
+          final fallbackMessage = fallbackModel == null
+              ? 'No verified fallback model is available.'
+              : 'Try failover to $fallbackModel.';
           _events.add(
             LiveServerEvent(
-              errorMessage:
-                  'Connection error (${sanitizeErrorMessage(error)}). Try failover to ${ModelRouter.nextFailoverModel(modelId)}.',
+              errorMessage: 'Connection error (${sanitizeErrorMessage(error)}). $fallbackMessage',
             ),
           );
         }
@@ -347,9 +357,12 @@ class GeminiLiveProxyClient {
     _setupTimer = Timer(const Duration(seconds: 15), () {
       if (_phase != LiveSessionPhase.awaitingSetup || _events.isClosed) return;
       _phase = LiveSessionPhase.error;
+      final pendingChannel = _channel;
+      _channel = null;
+      pendingChannel?.sink.close().catchError((Object _) {});
       _events.add(
         const LiveServerEvent(
-          errorMessage: 'Setup timed out. Tap Retry or Switch Model.',
+          errorMessage: 'Setup timed out. The connection was closed; tap Retry or Switch Model.',
         ),
       );
     });

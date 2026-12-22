@@ -3,6 +3,7 @@ main = "worker.js"
 compatibility_date = "2026-12-01"
 
 [vars]
-# Set FIREBASE_PROJECT_ID in Cloudflare Worker Dashboard -> Settings -> Variables
-# to enforce strict RS256 Firebase ID token verification on /live and /generate.
+# Set FIREBASE_PROJECT_ID in Cloudflare Worker Dashboard -> Settings -> Variables.
+# Protected routes fail closed with HTTP 503 when it is not configured.
+# All protected routes require RS256 Firebase ID tokens in Authorization: Bearer.
 # Never store GEMINI_API_KEY in this file; keep it in Cloudflare Encrypted Secrets.

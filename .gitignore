@@ -1,22 +1,31 @@
-# Secrets & Signing (NEVER commit)
-keystore_backup/
-*.jks
-*.keystore
-*.b64
-android/key.properties
+# Flutter / Dart
+.dart_tool/
+.packages
+.pub-cache/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Android local configuration and signing material
+android/local.properties
 android/app/google-services.json
+android/key.properties
+android/*.jks
+android/*.keystore
+**/*.jks
+**/*.keystore
+keystore_backup/
+
+# Local secrets
 .env
 .env.*
 !.env.example
+*.pem
+*.p12
+*.pfx
 
-# Flutter / Dart build artifacts
-.dart_tool/
-build/
-coverage/
-.packages
-.pub-cache/
-.flutter-plugins
-.flutter-plugins-dependencies
-*.iml
+# IDE / OS
 .idea/
 .vscode/
+.DS_Store
+Thumbs.db

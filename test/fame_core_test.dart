@@ -10,6 +10,7 @@ import 'package:fame/domain/engine/human_prompt_builder.dart';
 import 'package:fame/domain/engine/model_router.dart';
 import 'package:fame/domain/engine/voice_state_machine.dart';
 import 'package:fame/domain/models/character_profile.dart';
+import 'package:fame/core/persistence/fame_database.dart';
 
 void main() {
   test('All 8 characters have distinct voices and exact gender match', () {
@@ -20,16 +21,15 @@ void main() {
     expect(chars.map((c) => c.voiceName).toSet().length, 8);
   });
 
-  test('ModelRouter excludes 0/0 locked models and prioritizes Unlimited RPM', () {
+  test('ModelRouter contains only verified Live conversation models and finite failover', () {
     final ids = ModelRouter.liveVoiceModels.map((m) => m.id).toSet();
     expect(ids.first, 'gemini-4-live');
     for (final blocked in ModelRouter.blockedLockedModels) {
       expect(ids.contains(blocked), isFalse);
     }
-    expect(
-      ModelRouter.nextFailoverModel('gemini-4-live'),
-      'gemini-3.8-live-extended-thinking',
-    );
+    expect(ModelRouter.nextFailoverModel('gemini-4-live'), 'gemini-live-1');
+    expect(ModelRouter.nextFailoverModel('gemini-live-1'), isNull);
+    expect(ModelRouter.nextFailoverModel('unknown-model'), isNull);
   });
 
   test('HumanPromptBuilder includes anti-robotic XML blocks and language lock', () {
@@ -108,6 +108,24 @@ void main() {
     expect(event?.audioPcm24k?.length, 4);
   });
 
+  test('GeminiLiveProxyClient preserves every inline audio part in order', () {
+    final first = base64Encode(Uint8List.fromList(<int>[1, 2]));
+    final second = base64Encode(Uint8List.fromList(<int>[3, 4]));
+    final event = GeminiLiveProxyClient.parseServerMessage(jsonEncode({
+      'serverContent': {
+        'modelTurn': {
+          'parts': [
+            {'inlineData': {'data': first}},
+            {'text': 'spoken text'},
+            {'inlineData': {'data': second}},
+          ],
+        },
+      },
+    }));
+    expect(event?.audioPcm24k, Uint8List.fromList(<int>[1, 2, 3, 4]));
+    expect(event?.transcriptText, 'spoken text');
+  });
+
   test('GeminiLiveProxyClient enforces explicit port 443, keeps JWT out of URL, and sanitizes errors', () {
     final aiman = CharacterRoster.byId('aiman');
     expect(GeminiLiveProxyClient.resolveLanguageCode(aiman, null), 'ur-PK');
@@ -116,7 +134,6 @@ void main() {
 
     final proxyUri = GeminiLiveProxyClient.buildWebSocketUri(
       modelId: 'gemini-4-live',
-      firebaseIdToken: 'jwt-abc',
     );
     expect(proxyUri.host, 'fame-live-proxy.waheed786dar.workers.dev');
     expect(proxyUri.port, 443);
@@ -136,6 +153,18 @@ void main() {
     );
     expect(sanitized.contains('eyJhbGci'), isFalse);
     expect(sanitized.contains('[REDACTED'), isTrue);
+  });
+
+  test('Privacy consent requires the current policy version and timestamp', () {
+    const accepted = UserProfilePrefs(
+      privacyAccepted: true,
+      privacyPolicyVersion: UserProfilePrefs.currentPrivacyPolicyVersion,
+      privacyAcceptedAtMs: 123456789,
+    );
+    const skipped = UserProfilePrefs(onboardingCompleted: true);
+    expect(accepted.hasCurrentPrivacyConsent(UserProfilePrefs.currentPrivacyPolicyVersion), isTrue);
+    expect(accepted.hasCurrentPrivacyConsent('next-policy'), isFalse);
+    expect(skipped.hasCurrentPrivacyConsent(UserProfilePrefs.currentPrivacyPolicyVersion), isFalse);
   });
 
   test('AuthService enforces password strength and anti-enumeration error mapping', () {
