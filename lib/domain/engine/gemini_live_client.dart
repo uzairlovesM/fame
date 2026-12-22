@@ -29,6 +29,7 @@ class LiveServerEvent {
     this.setupComplete = false,
     this.interrupted = false,
     this.turnComplete = false,
+    this.interactionStatus,
     this.goAwayTimeLeft,
     this.sessionResumptionHandle,
     this.sessionResumable,
@@ -42,6 +43,7 @@ class LiveServerEvent {
   final bool setupComplete;
   final bool interrupted;
   final bool turnComplete;
+  final String? interactionStatus; // IN_PROGRESS | IDLE on thinking models
   final String? goAwayTimeLeft;
   final String? sessionResumptionHandle;
   final bool? sessionResumable;
@@ -74,8 +76,14 @@ class GeminiLiveProxyClient {
   /// Strips JWTs, API keys, and sensitive query parameters before showing errors.
   static String sanitizeErrorMessage(Object error) {
     var msg = error.toString();
-    msg = msg.replaceAll(RegExp(r'eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+'), '[REDACTED_TOKEN]');
-    msg = msg.replaceAll(RegExp(r'([?&](?:token|key)=)[^&\s\x27"]+'), r'$1[REDACTED]');
+    msg = msg.replaceAll(
+      RegExp(r'eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+'),
+      '[REDACTED_TOKEN]',
+    );
+    msg = msg.replaceAll(
+      RegExp(r'([?&](?:token|key)=)[^&\s\x27"]+'),
+      r'$1[REDACTED]',
+    );
     if (msg.length > 220) {
       msg = '${msg.substring(0, 220)}...';
     }
@@ -122,7 +130,8 @@ class GeminiLiveProxyClient {
           scheme: 'wss',
           host: 'generativelanguage.googleapis.com',
           port: 443,
-          path: '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+          path:
+              '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
           queryParameters: <String, String>{'key': trimmedByok},
         ),
       );
@@ -172,6 +181,8 @@ class GeminiLiveProxyClient {
 
       final interrupted = (content['interrupted'] as bool?) ?? false;
       final turnComplete = (content['turnComplete'] as bool?) ?? false;
+      final interactionStatus = content['interactionStatus'] as String? ??
+          content['interaction_status'] as String?;
 
       final inputTxMap = content['inputTranscription'] as Map<String, dynamic>?;
       final inputTx = inputTxMap?['text'] as String?;
@@ -180,7 +191,7 @@ class GeminiLiveProxyClient {
       final outputTx = outputTxMap?['text'] as String?;
 
       final modelTurn = content['modelTurn'] as Map<String, dynamic>?;
-      final parts = (modelTurn?['parts'] as List<dynamic>?) ?? const [];
+      final parts = (modelTurn?['parts'] as List<dynamic>?) ?? const <dynamic>[];
 
       final audioBuilder = BytesBuilder(copy: false);
       var hasAudio = false;
@@ -208,6 +219,7 @@ class GeminiLiveProxyClient {
         outputTranscription: outputTx,
         interrupted: interrupted,
         turnComplete: turnComplete,
+        interactionStatus: interactionStatus,
       );
     } on Object catch (e) {
       return LiveServerEvent(
@@ -219,11 +231,11 @@ class GeminiLiveProxyClient {
   Future<void> connect({
     required CharacterProfile character,
     String modelId = 'gemini-4-live',
-    ThinkingLevel thinkingLevel = ThinkingLevel.high,
+    ThinkingLevel thinkingLevel = ThinkingLevel.minimal,
     String? lockedLanguage,
     String? callerName,
     String? callVibe,
-    List<String> recentMemories = const [],
+    List<String> recentMemories = const <String>[],
     String? firebaseIdToken,
     String? directByokApiKey,
     String? resumeHandle,
@@ -258,7 +270,9 @@ class GeminiLiveProxyClient {
     try {
       await channel.ready.timeout(handshakeTimeout);
     } on Object {
-      try { await channel.sink.close(); } on Object catch (_) {}
+      try {
+        await channel.sink.close();
+      } on Object catch (_) {}
       _phase = LiveSessionPhase.error;
       rethrow;
     }
@@ -286,7 +300,7 @@ class GeminiLiveProxyClient {
               },
             },
           },
-          if (modelId == 'gemini-4-live')
+          if (modelId == 'gemini-4-live' || modelId == 'gemini-live-1')
             'thinkingConfig': <String, dynamic>{
               'thinkingLevel': thinkingLevel.apiValue,
             },
@@ -330,7 +344,8 @@ class GeminiLiveProxyClient {
               : 'Try failover to $fallbackModel.';
           _events.add(
             LiveServerEvent(
-              errorMessage: 'Connection error (${sanitizeErrorMessage(error)}). $fallbackMessage',
+              errorMessage:
+                  'Connection error (${sanitizeErrorMessage(error)}). $fallbackMessage',
             ),
           );
         }
@@ -362,7 +377,8 @@ class GeminiLiveProxyClient {
       pendingChannel?.sink.close().catchError((Object _) {});
       _events.add(
         const LiveServerEvent(
-          errorMessage: 'Setup timed out. The connection was closed; tap Retry or Switch Model.',
+          errorMessage:
+              'Setup timed out. The connection was closed; tap Retry or Switch Model.',
         ),
       );
     });
